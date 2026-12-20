@@ -94,8 +94,8 @@ calendar (on Radicale: a `[rights]` section for that user and collection).
 
 ## Supported sources
 
-towncal reads four kinds of event sources. Many town halls, libraries and chambers of commerce use
-one of these platforms. To find out which, open the site's events page and look at the URL and the
+towncal reads five kinds of event sources. Many town halls, libraries and chambers of commerce use
+one of these platforms, and many teams, clubs and schools publish a plain iCalendar feed. To find out which, open the site's events page and look at the URL and the
 page source.
 
 | `type` | Platform | How to recognise it and what to put in the config |
@@ -103,7 +103,16 @@ page source.
 | `civicplus_calendar` | CivicPlus municipal websites | The calendar is at `https://<town site>/Calendar.aspx`; the filter list shows the calendars (each has a `CID` number, visible in the URL when you pick one, e.g. `Calendar.aspx?CID=25`). Set `base_url` to the site's root and list the wanted calendars under `[calendar.source.categories]` as `CID = "name"`. towncal reads the month list views (`Calendar.aspx?CID=..&view=list&month=..&year=..`) and, with `detail_pages = true`, each event's detail page for the place, address and description. Leave out the meeting and holiday calendars. |
 | `jsonld_sitemap` | Any site whose event pages carry schema.org `Event` data (Wix event pages, many WordPress and Squarespace sites) | View the source of one event page and look for `<script type="application/ld+json">` with `"@type": "Event"`. Then find the sitemap that lists the event pages: start at `https://<site>/sitemap.xml` (often an index; on Wix it is `event-pages-sitemap.xml`). Set `sitemap_url` to it. Pages are refetched only when the sitemap's `lastmod` changes or after `page_max_age_hours`. |
 | `tribe_events` | WordPress with The Events Calendar (StellarWP) | `https://<site>/wp-json/tribe/events/v1/events` returns JSON. Set `base_url` to the site's root. Some sites label local times as UTC; keep `times_are_local = true` unless the times come out wrong. |
+| `ics_feed` | Any plain iCalendar (`.ics`) subscription feed: sports schedules, school calendars, club calendars | The "subscribe" or "add to calendar" link of the site (`webcal://` becomes `https://`). Set `feed_url`. Each VEVENT becomes an entry: start and end (time zones, UTC, all-day dates; an all-day event over several days becomes one entry per day), title, place, link, description and `STATUS:CANCELLED`. Repeating events (RRULE) are expanded inside the horizon; see below. |
 | `librarycalendar_json` | LibraryMarket LibraryCalendar (many public libraries) | Event pages look like `https://<name>.librarycalendar.com/event/<id>` (or the library's own domain). The JSON feed is `/events/feed/json` on the same host. Set `feed_url`, and `include_program_types` to the program types you want (the names shown in the site's filter). |
+
+**Repeating events in `ics_feed`.** A series is expanded in its own time zone inside today and
+`horizon_days` (FREQ DAILY, WEEKLY, MONTHLY and YEARLY with INTERVAL, COUNT, UNTIL, BYDAY with
+ordinals, BYMONTHDAY, BYMONTH; EXDATE, RDATE and changed or cancelled single instances via
+RECURRENCE-ID), at most 500 instances per series. Each instance is its own entry with the key
+`<source id>:<UID>/<YYYYMMDD>`, so merging, cancellations and the frozen past work as for every
+other source. A rule with other parts (BYSETPOS, BYHOUR, HOURLY and so on) is not guessed: that
+event is counted as a parse error and logged.
 
 **Why not the iCal feeds?** CivicPlus and The Events Calendar also offer plain iCal exports, and
 those are fine to subscribe to directly if they give you what you need. towncal reads the richer
@@ -207,6 +216,17 @@ failed), `max_page_bytes` (2 MiB: a longer HTML page is not read).
 | `jsonld_sitemap` | `sitemap_url`, `page_max_age_hours` (12), `skip_lastmod_older_than_days` (400), `use_offers` (false: take the price from `offers`), `use_description` (true), `allowed_hosts` (other hosts whose pages the sitemap may list; default none), `max_pages` (300 per run), `max_events_per_page` (50). Sitemap indexes and `.gz` sitemaps are not read: use the plain `urlset` sitemap |
 | `tribe_events` | `base_url`, `times_are_local` (true), `max_pages` (5) |
 | `librarycalendar_json` | `feed_url`, `include_program_types` (empty = all), `venue`, `address` (used when an event names only the branch) |
+| `ics_feed` | `feed_url`, `site_url` (link for events without their own URL), `max_feed_bytes` (5 MiB), `use_description` (true), `keep_alarms` (false: copy up to three relative display alarms such as `TRIGGER:-PT15M`), `keep_uids` (false, see below), `robots_unavailable_ok` (false: a robots.txt that answers 5xx or not at all counts as no rules; some feed hosts serve only the feed paths; a robots.txt that exists is always obeyed) |
+
+**Taking over a calendar that another importer filled.** If a collection already holds the
+feed's events, written by a simple importer as `<feed UID>.ics` with the feed's UIDs, set
+`keep_uids = true` on the source and `adopt_feed_uids = true` on the calendar. A new event then
+keeps the feed's UID and file name, and an existing item with that UID at exactly `<UID>.ics` is
+taken over in place (conditional PUT on its ETag, SEQUENCE + 1, logged as `adopt`) instead of
+being written twice. An item with that UID under another name, or two items with it, are never
+touched (logged as `feed_uid_taken` / `feed_uid_ambiguous`). Items that are not in the feed stay
+as they are. Run `towncal run --dry-run` first and stop the old importer before the real run: one
+writer per calendar.
 
 ## Logging
 

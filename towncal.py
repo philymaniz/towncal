@@ -4,7 +4,8 @@
 """towncal - keep public town and library events in your own CalDAV calendar.
 
 Reads public event sources (CivicPlus calendar pages, JSON-LD event pages from a sitemap, The
-Events Calendar REST API, LibraryMarket LibraryCalendar JSON feeds), keeps the events that pass
+Events Calendar REST API, LibraryMarket LibraryCalendar JSON feeds, plain iCalendar feeds), keeps
+the events that pass
 the configured filters, merges the same event published by several sources into one entry and
 writes it to a dedicated calendar over CalDAV (PUT with If-Match / If-None-Match). One config can
 hold several calendars (towns), each with its own collection, sources, filters and state.
@@ -63,7 +64,7 @@ import urllib.robotparser
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 PROJECT_URL = "https://github.com/philymaniz/towncal"  # goes into the User-Agent
 DEFAULT_USER_AGENT = "towncal/%s" % VERSION + (" (+%s)" % PROJECT_URL if PROJECT_URL else "")
 # Kept from the tool towncal grew out of, so that calendars written by it stay recognised:
@@ -248,6 +249,8 @@ class Occ:
     category: str = ""
     priority: int = 0
     source_name: str = ""
+    feed_uid: str = ""                 # ics_feed with keep_uids: the feed's own UID kept as the entry UID
+    alarms: list = dataclasses.field(default_factory=list)   # ics_feed keep_alarms: relative TRIGGERs
     legacy_key: str = ""               # older key form of the same occurrence (migration)
 
 
@@ -480,24 +483,28 @@ class Fetcher:
                 self.sleep(gap)
         self.last[host] = self.clock()
 
-    def _robots(self, url):
-        """robots.txt parser of the host (fetched once, cached); a 4xx (not 429) allows everything, any other failure stops the fetch."""
+    def _robots(self, url, unavailable_ok=False):
+        """robots.txt parser of the host (fetched once, cached); a 4xx (not 429) allows everything, any
+        other failure stops the fetch, unless unavailable_ok (5xx or no answer = no rules)."""
         p = urllib.parse.urlsplit(url)
         host = p.netloc.lower()
-        if host in self.robots:
-            return self.robots[host]
+        ck = (host, bool(unavailable_ok))
+        if ck in self.robots:
+            return self.robots[ck]
         rurl = "%s://%s/robots.txt" % (p.scheme, p.netloc)
         rp = urllib.robotparser.RobotFileParser()
         try:
-            body = self._get(rurl, max_age=86400, host=host, delay=self.min_delay)
+            body = self._get(rurl, max_age=86400, host=host, delay=self.min_delay, soft=unavailable_ok)
             rp.parse(body.decode("utf-8", "replace").splitlines())
         except FetchError as e:
             # RFC 9309: a 4xx answer means no rules; 429 and 5xx or no answer stop the fetch
             if e.status and 400 <= e.status < 500 and e.status != 429:
                 rp.parse([])
+            elif unavailable_ok and (e.status is None or e.status >= 500):
+                rp.parse([])             # source option robots_unavailable_ok
             else:
                 raise FetchError("robots.txt of %s unavailable (%s): not fetching" % (host, e))
-        self.robots[host] = rp
+        self.robots[ck] = rp
         return rp
 
     def check_url(self, url, resolve=True):
@@ -517,15 +524,17 @@ class Fetcher:
             raise FetchError("refusing %s: resolves to a non-public address (%s); allow_private_hosts "
                              "in [global] permits it" % (host, ", ".join(bad[:3])))
 
-    def get(self, url, max_age=0, stale_before=None, max_bytes=None):
+    def get(self, url, max_age=0, stale_before=None, max_bytes=None, robots_unavailable_ok=False):
         """Body of URL as text. max_age: seconds a cached copy is used without asking the server;
         stale_before: epoch seconds, a cached copy fetched before it is not fresh (sitemap lastmod);
-        max_bytes: FetchError for a longer body (HTML pages)."""
+        max_bytes: FetchError for a longer body (HTML pages); robots_unavailable_ok: a robots.txt
+        that cannot be read (5xx, no answer) counts as no rules (calendar subscription feeds on
+        hosts that answer only the feed paths); a robots.txt that is there is still obeyed."""
         if self.deadline and self.clock() > self.deadline:
             raise FetchError("run deadline reached (run_deadline_minutes): %s not fetched" % url[:200])
         self.check_url(url, resolve=not self.offline)
         host = urllib.parse.urlsplit(url).netloc.lower()
-        rp = self._robots(url)
+        rp = self._robots(url, robots_unavailable_ok)
         if not rp.can_fetch(self.ua, url):
             raise FetchError("robots.txt disallows %s" % url)
         delay = max(self.min_delay, float(rp.crawl_delay(self.ua) or 0))
@@ -561,9 +570,10 @@ class Fetcher:
                 continue
         return n
 
-    def _get(self, url, max_age, host, delay, stale_before=None):
+    def _get(self, url, max_age, host, delay, stale_before=None, soft=False):
         """Polite GET: cache, conditional request, per-host delay, Retry-After; offline only the cache.
-        A failed request is retried (up to 3 tries); there is no fallback to a stale copy."""
+        A failed request is retried (up to 3 tries); there is no fallback to a stale copy. soft: one
+        try, and a 429/503 does not block the host (an optional robots.txt)."""
         meta, body = self._load(url)
         now = self.clock()
         if meta and body is not None:
@@ -587,14 +597,15 @@ class Fetcher:
             if meta.get("last_modified"):
                 headers["If-Modified-Since"] = meta["last_modified"]
         err = None
-        for attempt in range(3):
+        for attempt in range(1 if soft else 3):
             self._wait(host, delay)
             self.stats["requests"] += 1
             try:
                 status, rh, data = self.transport(url, headers, self.timeout)
             except FetchError as e:
                 err = e
-                self.sleep(5 * 2 ** attempt)
+                if not soft:
+                    self.sleep(5 * 2 ** attempt)
                 continue
             if status == 304 and body is not None:
                 self.stats["not_modified"] += 1
@@ -605,13 +616,14 @@ class Fetcher:
                 self._save(url, {"url": url, "fetched": self.clock(), "etag": rh.get("etag", ""),
                                  "last_modified": rh.get("last-modified", "")}, data)
                 return data
-            if status in (429, 503):
+            if status in (429, 503) and not soft:
                 ra = retry_after(rh.get("retry-after"), self.clock())
                 self.hosts.setdefault(host, {})["blocked_until"] = self.clock() + max(ra, 600)
                 raise FetchError("status %d from %s, Retry-After %ds" % (status, host, ra), status)
             if status >= 500:
                 err = FetchError("status %d for %s" % (status, url), status)
-                self.sleep(5 * 2 ** attempt)
+                if not soft:
+                    self.sleep(5 * 2 ** attempt)
                 continue
             raise FetchError("status %d for %s" % (status, url), status)
         raise err
@@ -1228,11 +1240,401 @@ def _library_event(src, ctx, ev, types):
     return split_days(src["id"], key, title, s, e, ctx.tz, "", **fields)
 
 
+# ----------------------------------------------------------------------------------------------
+# plain iCalendar feeds: RFC 5545 text -> VEVENTs -> Occ list
+ICS_MAX_BYTES = 5 * 1024 * 1024           # per feed (max_feed_bytes per source)
+ICS_MAX_INSTANCES = 500                   # occurrences of one recurring series inside the window
+ICS_MAX_STEPS = 20000                     # RRULE periods looked at per series (bounded work)
+SAFE_FEED_UID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+=-]{0,199}")
+_ICS_KEY_UID = re.compile(r"[A-Za-z0-9._@+=-]{1,200}")
+_ICS_TRIGGER = re.compile(r"-P(\d+W|(\d+D)?(T(\d+H)?(\d+M)?(\d+S)?)?)")
+_ICS_DURATION = re.compile(r"\+?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?")
+_WIN_TZ = {"eastern standard time": "America/New_York", "central standard time": "America/Chicago",
+           "mountain standard time": "America/Denver", "pacific standard time": "America/Los_Angeles",
+           "us eastern standard time": "America/Indiana/Indianapolis", "utc": "UTC",
+           "gmt standard time": "Europe/London"}
+_WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+
+
+def ics_unescape(v):
+    """TEXT value of a content line -> plain text (\\n, \\, \\; \\\\ undone) in one linear pass."""
+    return re.sub(r"\\([nN,;\\])", lambda m: "\n" if m.group(1) in "nN" else m.group(1), v)
+
+
+def ics_components(text):
+    """Parse iCalendar text into a list of VEVENT dicts: {"NAME": [(params, value), ...],
+    "_alarms": [trigger, ...]}. Lines are unfolded (CRLF or LF plus a space or tab); one linear pass;
+    other components (VTIMEZONE, VTODO, ...) are skipped. Raises SourceError when it is no
+    VCALENDAR."""
+    text = text.lstrip("\ufeff")
+    if not re.match(r"\s*BEGIN:VCALENDAR\b", text, re.I):
+        raise SourceError("not an iCalendar file (no BEGIN:VCALENDAR)")
+    events, stack, ev, alarm = [], [], None, None
+    for line in re.sub(r"\r?\n[ \t]", "", text).splitlines():
+        if not line or ":" not in line:
+            continue
+        head, value = line.split(":", 1)
+        parts = head.split(";")
+        name = parts[0].strip().upper()
+        if name == "BEGIN":
+            comp = value.strip().upper()
+            stack.append(comp)
+            if comp == "VEVENT" and stack[:-1] == ["VCALENDAR"]:
+                ev = {"_alarms": []}
+            elif comp == "VALARM" and ev is not None:
+                alarm = {}
+            continue
+        if name == "END":
+            comp = value.strip().upper()
+            if stack and stack[-1] == comp:
+                stack.pop()
+            if comp == "VEVENT" and ev is not None:
+                events.append(ev)
+                ev = None
+            elif comp == "VALARM" and ev is not None and alarm is not None:
+                ev["_alarms"].append(alarm)
+                alarm = None
+            continue
+        params = {}
+        for p in parts[1:]:
+            if "=" in p:
+                k, v = p.split("=", 1)
+                params[k.strip().upper()] = v.strip().strip('"')
+        if alarm is not None:
+            alarm.setdefault(name, (params, value))
+        elif ev is not None and len(stack) == 2:
+            ev.setdefault(name, []).append((params, value))
+    return events
+
+
+def ics_zone(tzid, default):
+    """ZoneInfo for a TZID parameter: an IANA name, a /vendor/prefixed IANA name or a common Windows
+    name; ValueError for anything else."""
+    if not tzid:
+        return default
+    t = tzid.strip()
+    if t.lower() in _WIN_TZ:
+        return ZoneInfo(_WIN_TZ[t.lower()])
+    parts = t.strip("/").split("/")
+    for i in range(len(parts)):
+        name = "/".join(parts[i:])
+        if re.fullmatch(r"[A-Za-z_]+(/[A-Za-z0-9_+-]+){0,2}", name):
+            try:
+                return ZoneInfo(name)
+            except (KeyError, ValueError, OSError):
+                continue
+    raise ValueError("unknown TZID %r" % tzid[:60])
+
+
+def ics_value_dt(params, value, tz):
+    """(value, is_date) of a DATE or DATE-TIME property: a date, or an aware datetime (UTC for Z,
+    its TZID, else the calendar's zone for a floating time)."""
+    v = value.strip()
+    if params.get("VALUE", "").upper() == "DATE" or re.fullmatch(r"\d{8}", v):
+        return dt.datetime.strptime(v[:8], "%Y%m%d").date(), True
+    m = re.fullmatch(r"(\d{8}T\d{4}(?:\d\d)?)(Z?)", v)
+    if not m:
+        raise ValueError("bad date-time %r" % v[:40])
+    fmt = "%Y%m%dT%H%M%S" if len(m.group(1)) == 15 else "%Y%m%dT%H%M"
+    t = dt.datetime.strptime(m.group(1), fmt)
+    if m.group(2):
+        return t.replace(tzinfo=dt.timezone.utc), False
+    return t.replace(tzinfo=ics_zone(params.get("TZID"), tz)), False
+
+
+def ics_duration(value):
+    """timedelta of a positive DURATION value; ValueError otherwise."""
+    m = _ICS_DURATION.fullmatch(value.strip())
+    if not m or not any(m.groups()):
+        raise ValueError("bad duration %r" % value[:40])
+    w, d, h, mi, s = (int(x or 0) for x in m.groups())
+    return dt.timedelta(weeks=w, days=d, hours=h, minutes=mi, seconds=s)
+
+
+def _ics_list(ev, name, tz):
+    """All DATE / DATE-TIME values of a (possibly repeated, comma-separated) property."""
+    out = []
+    for params, value in ev.get(name, []):
+        for v in value.split(","):
+            if v.strip():
+                out.append(ics_value_dt(params, v, tz)[0])
+    return out
+
+
+def _nth_weekdays(year, month, wd, n):
+    """Days of a month that are weekday wd (0=Monday); n=0 all of them, n>0 the n-th, n<0 from the end."""
+    first = dt.date(year, month, 1)
+    nxt = dt.date(year + month // 12, month % 12 + 1, 1)
+    days = [first + dt.timedelta(days=i) for i in range((nxt - first).days)
+            if (first + dt.timedelta(days=i)).weekday() == wd]
+    if n == 0:
+        return days
+    try:
+        return [days[n - 1 if n > 0 else n]]
+    except IndexError:
+        return []
+
+
+def rrule_dates(rule, start_day, window_from, window_to):
+    """Days of a recurrence (RRULE value) starting on start_day, in order, up to window_to (and
+    UNTIL / COUNT); days before window_from are skipped but still counted for COUNT. Supported:
+    FREQ=DAILY|WEEKLY|MONTHLY|YEARLY, INTERVAL, COUNT, UNTIL, BYDAY (WEEKLY plain days, MONTHLY and
+    YEARLY with an optional ordinal such as 2TU or -1FR), BYMONTHDAY (MONTHLY), BYMONTH, WKST
+    (ignored). Anything else (BYSETPOS, BYHOUR, BYWEEKNO, BYYEARDAY, HOURLY, ...) raises ValueError:
+    the series is counted as a parse error instead of being guessed."""
+    parts = {}
+    for p in rule.strip().split(";"):
+        if "=" in p:
+            k, v = p.split("=", 1)
+            parts[k.strip().upper()] = v.strip().upper()
+    freq = parts.pop("FREQ", "")
+    if freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY"):
+        raise ValueError("RRULE FREQ=%s not supported" % freq[:20])
+    interval = int(parts.pop("INTERVAL", "1") or 1)
+    if not 1 <= interval <= 1000:
+        raise ValueError("RRULE INTERVAL out of range")
+    count = int(parts.pop("COUNT")) if "COUNT" in parts else None
+    until = None
+    if "UNTIL" in parts:
+        until = dt.datetime.strptime(parts.pop("UNTIL")[:8], "%Y%m%d").date()
+    parts.pop("WKST", None)
+    byday = []
+    for tok in [x for x in parts.pop("BYDAY", "").split(",") if x]:
+        m = re.fullmatch(r"([+-]?\d{1,2})?(MO|TU|WE|TH|FR|SA|SU)", tok)
+        if not m:
+            raise ValueError("RRULE BYDAY %r not supported" % tok[:10])
+        byday.append((int(m.group(1) or 0), _WEEKDAYS.index(m.group(2))))
+    bymonthday = [int(x) for x in parts.pop("BYMONTHDAY", "").split(",") if x]
+    bymonth = [int(x) for x in parts.pop("BYMONTH", "").split(",") if x]
+    if parts:
+        raise ValueError("RRULE parts not supported: %s" % ",".join(sorted(parts))[:60])
+    if freq == "WEEKLY" and any(n for n, _ in byday):
+        raise ValueError("RRULE WEEKLY with an ordinal BYDAY")
+    if bymonthday and freq != "MONTHLY":
+        raise ValueError("RRULE BYMONTHDAY only with FREQ=MONTHLY")
+    end = min(window_to, until) if until else window_to
+
+    def period(i):
+        """Candidate days of the i-th period (sorted)."""
+        if freq == "DAILY":
+            return [start_day + dt.timedelta(days=i * interval)]
+        if freq == "WEEKLY":
+            ws = start_day - dt.timedelta(days=start_day.weekday()) + dt.timedelta(weeks=i * interval)
+            wds = sorted({w for _n, w in byday}) or [start_day.weekday()]
+            return [ws + dt.timedelta(days=w) for w in wds]
+        if freq == "MONTHLY":
+            mi = start_day.month - 1 + i * interval
+            y, mo = start_day.year + mi // 12, mi % 12 + 1
+            months = [(y, mo)]
+        else:
+            y = start_day.year + i * interval
+            months = [(y, m) for m in (bymonth or [start_day.month])]
+        out = []
+        for y, mo in months:
+            nxt = dt.date(y + mo // 12, mo % 12 + 1, 1)
+            last = (nxt - dt.timedelta(days=1)).day
+            if byday:
+                for n, w in byday:
+                    out += _nth_weekdays(y, mo, w, n)
+            elif bymonthday:
+                for md in bymonthday:
+                    d = md if md > 0 else last + 1 + md
+                    if 1 <= d <= last:
+                        out.append(dt.date(y, mo, d))
+            elif start_day.day <= last:   # Feb 30 & co. do not exist: skipped, as RFC 5545 says
+                out.append(dt.date(y, mo, start_day.day))
+        return sorted(set(out))
+
+    first_i = 0
+    if count is None and freq in ("DAILY", "WEEKLY") and window_from > start_day:
+        step = interval * (1 if freq == "DAILY" else 7)
+        first_i = max((window_from - start_day).days // step - 1, 0)   # skip whole periods (no COUNT)
+    out, n = [], 0
+    for i in range(first_i, first_i + ICS_MAX_STEPS):
+        days = period(i)
+        if days and days[0] > end:
+            return out
+        for d in days:
+            if d < start_day or d > end:
+                continue
+            if bymonth and freq != "YEARLY" and d.month not in bymonth:
+                continue
+            n += 1
+            if count is not None and n > count:
+                return out
+            if d >= window_from:
+                out.append(d)
+                if len(out) > ICS_MAX_INSTANCES:
+                    raise ValueError("more than %d occurrences in the window" % ICS_MAX_INSTANCES)
+    raise ValueError("RRULE needs more than %d periods" % ICS_MAX_STEPS)
+
+
+def fetch_ics_feed(src, ctx):
+    """Adapter for a plain iCalendar feed (an .ics URL) -> Occ list. VEVENTs are
+    keyed by UID (a recurring series' occurrences by UID plus original day); RRULEs are expanded
+    inside today..horizon (rrule_dates), EXDATE and RDATE honoured, RECURRENCE-ID overrides replace
+    their occurrence. STATUS:CANCELLED -> cancelled."""
+    body = ctx.fetcher.get(src["feed_url"], max_bytes=int(src.get("max_feed_bytes", ICS_MAX_BYTES)),
+                           robots_unavailable_ok=bool(src.get("robots_unavailable_ok", False)))
+    events = ics_components(body)
+    masters, overrides = {}, {}
+    for ev in events:
+        ctx.items_seen += 1
+        try:
+            uid = ev.get("UID", [({}, "")])[0][1].strip()
+            if not uid:
+                raise ValueError("VEVENT without UID")
+            if "RECURRENCE-ID" in ev:
+                rp, rv = ev["RECURRENCE-ID"][0]
+                overrides[(uid, ics_value_dt(rp, rv, ctx.tz)[0])] = ev   # a date or an aware datetime
+            elif uid in masters:
+                raise ValueError("UID %r twice in the feed" % uid[:60])
+            else:
+                masters[uid] = ev
+        except (KeyError, ValueError, TypeError, IndexError, OverflowError):
+            ctx.parse_errors += 1
+    out = []
+    for uid, ev in masters.items():
+        try:
+            out.extend(_ics_series(src, ctx, uid, ev, overrides))
+        except (KeyError, ValueError, TypeError, IndexError, OverflowError) as e:
+            ctx.parse_errors += 1
+            if ctx.log:
+                ctx.log("info", "parse_error source=%s uid=%s error=[%s]" % (src["id"], log_safe(uid[:60]), e))
+    for (uid, rid), ev in overrides.items():     # an override of a series the feed does not carry
+        if uid not in masters:
+            try:
+                s, all_day = ics_value_dt(*ev["DTSTART"][0], ctx.tz)
+                out.extend(_ics_occ(src, ctx, uid, ev, s, all_day, _ics_length(ev, s, all_day, ctx.tz),
+                                    "%s/%s" % (_ics_key(src, uid), rid.strftime("%Y%m%d")), single=False))
+            except (KeyError, ValueError, TypeError, IndexError, OverflowError):
+                ctx.parse_errors += 1
+    return out
+
+
+def _ics_key(src, uid):
+    """Stable key of a feed UID: the UID itself when it is short and plain, else a hash of it."""
+    u = uid if _ICS_KEY_UID.fullmatch(uid) else "h" + hashlib.sha1(uid.encode()).hexdigest()[:32]
+    return "%s:%s" % (src["id"], u)
+
+
+def _ics_length(ev, start, all_day, tz):
+    """Length of an event from DTEND or DURATION (all-day default one day; a timed event without
+    either has no end: the calendar's default duration applies)."""
+    length = None
+    if "DTEND" in ev:
+        end, _ = ics_value_dt(*ev["DTEND"][0], tz)
+        if all_day == (not isinstance(end, dt.datetime)):
+            length = end - start
+    elif "DURATION" in ev:
+        length = ics_duration(ev["DURATION"][0][1])
+    if length is None or length <= dt.timedelta(0):
+        length = dt.timedelta(days=1) if all_day else None
+    return length
+
+
+def _ics_series(src, ctx, uid, ev, overrides):
+    """Occ entries of one VEVENT (and its occurrences when it has an RRULE or RDATE)."""
+    start, all_day = ics_value_dt(*ev["DTSTART"][0], ctx.tz)
+    length = _ics_length(ev, start, all_day, ctx.tz)
+    day0 = start if all_day else start.date()        # recurrence runs in DTSTART's own zone
+    tz0 = None if all_day else start.tzinfo
+    recurring = "RRULE" in ev or "RDATE" in ev
+    base_key = _ics_key(src, uid)
+    if not recurring:
+        occ_days = [(day0, start, ev, base_key, length)]
+    else:
+        lo, hi = ctx.today - dt.timedelta(days=MAX_SPAN_DAYS), ctx.horizon
+        days = set()
+        for _p, rule in ev.get("RRULE", [])[:1]:
+            days.update(rrule_dates(rule, day0, lo, hi))
+        if "RRULE" not in ev and lo <= day0 <= hi:
+            days.add(day0)
+        for r in _ics_list(ev, "RDATE", ctx.tz):
+            rd = r if not isinstance(r, dt.datetime) else r.astimezone(tz0 or ctx.tz).date()
+            if lo <= rd <= hi:
+                days.add(rd)
+        for x in _ics_list(ev, "EXDATE", ctx.tz):
+            days.discard(x if not isinstance(x, dt.datetime) else x.astimezone(tz0 or ctx.tz).date())
+        if len(days) > ICS_MAX_INSTANCES:
+            raise ValueError("more than %d occurrences in the window" % ICS_MAX_INSTANCES)
+        occ_days = []
+        for d in sorted(days):
+            orig = d if all_day else dt.datetime.combine(d, start.time(), tz0)   # wall-clock time, DST-correct
+            o_ev, ln = overrides.get((uid, orig), ev), length
+            if o_ev is not ev:
+                s2, ad2 = ics_value_dt(*o_ev["DTSTART"][0], ctx.tz)
+                if ad2 != all_day:
+                    raise ValueError("override changes all-day/timed")
+                if "DTEND" in o_ev or "DURATION" in o_ev:
+                    ln = _ics_length(o_ev, s2, all_day, ctx.tz)
+            else:
+                s2 = orig
+            occ_days.append((d, s2, o_ev, "%s/%s" % (base_key, d.strftime("%Y%m%d")), ln))
+    out = []
+    for _d, s, e_ev, key, ln in occ_days:
+        out.extend(_ics_occ(src, ctx, uid, e_ev, s, all_day, ln, key, single=not recurring))
+    return out
+
+
+def _ics_text(ev, name):
+    """Unescaped TEXT value of the first property NAME of an event ('' when missing)."""
+    v = ev.get(name)
+    return ics_unescape(v[0][1]).strip() if v else ""
+
+
+def _ics_occ(src, ctx, uid, ev, start, all_day, length, key, single):
+    """Occ entries of one occurrence (several for an event over several days)."""
+    title = clean_title(_ics_text(ev, "SUMMARY"))
+    if not title:
+        raise ValueError("VEVENT without SUMMARY")
+    cats = ", ".join(_ics_text(ev, "CATEGORIES").split(","))
+    if not ctx.keep(title, cats):
+        return []
+    end = start + length if length is not None else None
+    first_day = start if all_day else start.astimezone(ctx.tz).date()
+    last_day = (end - dt.timedelta(days=1) if all_day else end.astimezone(ctx.tz).date()) if end else first_day
+    if last_day < ctx.today or first_day > ctx.horizon:
+        return []
+    url = safe_url(_ics_text(ev, "URL"))
+    status = "CANCELLED" if _ics_text(ev, "STATUS").upper() == "CANCELLED" else (
+        status_from_text(title) or "CONFIRMED")
+    desc = _ics_text(ev, "DESCRIPTION")[:4000] if src.get("use_description", True) else ""
+    alarms = []
+    if src.get("keep_alarms"):
+        for a in ev.get("_alarms", []):
+            tp, tv = a.get("TRIGGER", ({}, ""))
+            tv = tv.strip().upper()
+            if tp.get("VALUE", "DURATION").upper() == "DURATION" and tp.get("RELATED", "START").upper() == "START" \
+                    and _ICS_TRIGGER.fullmatch(tv) and tv not in alarms:
+                alarms.append(tv)
+        alarms = alarms[:3]
+    fields = dict(venue=_ics_text(ev, "LOCATION")[:300], description=desc, website=url,
+                  organizer=src.get("organizer", ""), source_url=url or src.get("site_url") or src["feed_url"],
+                  category=cats, status=status)
+    feed_uid = uid if (single and src.get("keep_uids") and SAFE_FEED_UID.fullmatch(uid)) else ""
+    if all_day:
+        n = span_days(first_day, last_day)
+        res = []
+        for k in range(n):
+            o = Occ(src["id"], key + ("#%d" % k if n > 1 else ""), title, first_day + dt.timedelta(days=k), **fields)
+            o.notes = [] if n == 1 else ["Daily hours not announced."]
+            res.append(o)
+    else:
+        res = split_days(src["id"], key, title, start, end, ctx.tz, desc, **fields)
+    for o in res:
+        o.alarms = list(alarms)
+        if len(res) == 1:
+            o.feed_uid = feed_uid
+    return res
+
+
 ADAPTERS = {
     "civicplus_calendar": fetch_civicplus,
     "jsonld_sitemap": fetch_jsonld_sitemap,
     "tribe_events": fetch_tribe_events,
     "librarycalendar_json": fetch_librarycalendar,
+    "ics_feed": fetch_ics_feed,
 }
 
 
@@ -1363,6 +1765,7 @@ class Existing:
     location: str = ""
     status: str = ""                   # STATUS value as stored
     text: str = ""                     # the stored iCalendar text (for a status-only change)
+    raw: bool = False                  # UID is not uid@event-sync (a kept feed UID)
 
 
 class Group:
@@ -1468,6 +1871,8 @@ class Entry:
     url: str
     status: str
     categories: list
+    raw_uid: bool = False              # write UID as it is (a feed's own UID, keep_uids)
+    alarms: list = dataclasses.field(default_factory=list)
 
 
 def build_entry(g, cal, existing):
@@ -1546,10 +1951,11 @@ def build_entry(g, cal, existing):
     if ex:
         legacy = {o.legacy_key for o in occs if o.legacy_key and o.legacy_key != o.key}
         keys |= ex.keys - legacy         # older-form keys are replaced by the full-URL keys
-    uid = g.uid or hashlib.sha1(("%s|%s" % (cal["name"], primary.key)).encode()).hexdigest()[:32]
+    uid = g.uid or primary.feed_uid or hashlib.sha1(("%s|%s" % (cal["name"], primary.key)).encode()).hexdigest()[:32]
+    raw = ex.raw if ex else bool(primary.feed_uid and uid == primary.feed_uid)
     cats = sorted({o.category for o in occs if o.category})
     return Entry(uid, sorted(keys), title, primary.day, start, end, location, "\n".join(lines).strip(),
-                 first("website") or primary.source_url, status, cats)
+                 first("website") or primary.source_url, status, cats, raw, list(primary.alarms))
 
 
 # ----------------------------------------------------------------------------------------------
@@ -1663,6 +2069,11 @@ def status_patch(ex, e, by, down, stamp=None):
             in_ev = True
         elif ln == "END:VEVENT":
             in_ev = False
+        elif in_ev and ln == "BEGIN:VALARM":
+            in_ev = "alarm"              # an alarm's DESCRIPTION is not the event's
+        elif in_ev == "alarm":
+            if ln == "END:VALARM":
+                in_ev = True
         elif in_ev and name == "SUMMARY":
             ln = "SUMMARY:" + ical_escape(e.title)
         elif in_ev and name == "STATUS":
@@ -1701,6 +2112,9 @@ def event_props(e, tzid):
     if e.categories:
         p.append("CATEGORIES:" + ",".join(ical_escape(c) for c in e.categories))
     p.append(KEYS_PROP + ":" + ical_escape(" ".join(e.keys)))
+    for trig in e.alarms:                # ics_feed keep_alarms: only checked relative triggers
+        if _ICS_TRIGGER.fullmatch(trig):
+            p += ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:Reminder", "TRIGGER:" + trig, "END:VALARM"]
     return p
 
 
@@ -1716,7 +2130,7 @@ def to_ical(e, tzid, sequence=0, created=None, stamp=None):
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:" + PRODID, "CALSCALE:GREGORIAN"]
     if e.start:
         lines += vtimezone(tzid, e.start.year - 1, e.end.year + 1).splitlines()
-    lines += ["BEGIN:VEVENT", "UID:%s@%s" % (e.uid, UID_DOMAIN), "DTSTAMP:" + stamp,
+    lines += ["BEGIN:VEVENT", "UID:" + (e.uid if e.raw_uid else "%s@%s" % (e.uid, UID_DOMAIN)), "DTSTAMP:" + stamp,
               "CREATED:" + (created or stamp), "LAST-MODIFIED:" + stamp, "SEQUENCE:%d" % sequence]
     lines += props
     lines += [HASH_PROP + ":" + content_hash(props), "END:VEVENT", "END:VCALENDAR"]
@@ -1734,6 +2148,12 @@ def parse_existing(href, etag, text):
             continue
         if ln == "END:VEVENT":
             break
+        if ln == "BEGIN:VALARM":
+            in_ev = False                # an alarm's lines are not the event's
+            continue
+        if ln == "END:VALARM":
+            in_ev = True
+            continue
         if in_ev and ":" in ln:
             name, val = ln.split(":", 1)
             props.setdefault(name.split(";")[0].upper(), (name, val))
@@ -1751,7 +2171,10 @@ def parse_existing(href, etag, text):
         seq = int(props.get("SEQUENCE", ("", "0"))[1] or 0)
     except ValueError:
         seq = 0
-    managed = KEYS_PROP in props and uidv.endswith("@" + UID_DOMAIN)
+    raw = not uidv.endswith("@" + UID_DOMAIN)
+    # a kept feed UID (ics_feed keep_uids) is ours only with a key that names exactly that UID
+    managed = KEYS_PROP in props and (not raw or bool(
+        SAFE_FEED_UID.fullmatch(uidv) and any(k.split(":", 1)[-1] == uidv for k in keys.split())))
     start = None
     m = re.fullmatch(r"(\d{8}T\d{6})(Z?)", dval)
     tzm = re.search(r";TZID=([^;:]+)", dname)
@@ -1767,7 +2190,7 @@ def parse_existing(href, etag, text):
     location = props.get("LOCATION", ("", ""))[1].replace("\\,", ",").replace("\\;", ";")
     return Existing(uid, href, etag, set(keys.split()), props.get(HASH_PROP, ("", ""))[1],
                     seq, props.get("CREATED", ("", ""))[1], day, title, managed, start, location,
-                    props.get("STATUS", ("", ""))[1].strip(), text)
+                    props.get("STATUS", ("", ""))[1].strip(), text, raw)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -1984,17 +2407,21 @@ def check_collection_path(path):
     return path
 
 
-def item_href(collection, uid):
-    """Href of an entry from collection and UID; refuses UIDs that are not our 32-hex ones."""
-    if not re.fullmatch(r"[0-9a-f]{32}", uid):
+def item_href(collection, uid, raw=False):
+    """Href of an entry from collection and UID; refuses UIDs that are not our 32-hex ones (raw: a
+    kept feed UID of the plain SAFE_FEED_UID form, file <uid>.ics)."""
+    if not (SAFE_FEED_UID.fullmatch(uid) if raw else re.fullmatch(r"[0-9a-f]{32}", uid)):
         raise ValueError("refusing a write: uid %r is not one of ours" % uid)
     return collection + uid + ".ics"
 
 
-def guard_href(collection, href):
-    """Safety check: only our 32-hex .ics files inside the managed collection may be written."""
+def guard_href(collection, href, raw_uid=None):
+    """Safety check: only our 32-hex .ics files inside the managed collection may be written, and
+    for an entry with a kept feed UID (raw_uid) exactly <raw_uid>.ics."""
     rest = href[len(collection):] if href.startswith(collection) else None
-    if rest is None or not re.fullmatch(r"[0-9a-f]{32}\.ics", rest):
+    ok = rest is not None and (re.fullmatch(r"[0-9a-f]{32}\.ics", rest) or bool(
+        raw_uid and SAFE_FEED_UID.fullmatch(raw_uid) and rest == raw_uid + ".ics"))
+    if not ok:
         raise ValueError("refusing to write outside the managed collection: %r" % href)
     return href
 
@@ -2077,12 +2504,19 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
     # keep only the entries this tool manages (our UID scheme); everything else is counted and left alone
     existing = {}
     unmanaged = 0
+    foreign, foreign_twice = {}, set()      # unmanaged items by UID (adopt_feed_uids)
     for href, (etag, text) in items.items():
         ex = parse_existing(href, etag, text)
         if not ex.managed:
             unmanaged += 1
+            if ex.raw and ex.uid:
+                if ex.uid in foreign:
+                    foreign_twice.add(ex.uid)
+                foreign[ex.uid] = ex
             continue
         existing[ex.uid] = ex
+    for u in foreign_twice:
+        foreign.pop(u, None)
 
     # 2. sources
     today = today or dt.datetime.now(tz).date()
@@ -2155,6 +2589,36 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
         occs.extend(found)
 
     # 3. merge and plan
+    # a kept feed UID that an item not made by towncal already has: with
+    # adopt_feed_uids that item is taken over in place (same href and UID, it gets our keys and is
+    # rewritten from the feed; the migration off an older importer); without it the occurrence is
+    # skipped, so nothing is written twice and no foreign item is overwritten
+    adopt = bool(cal.get("adopt_feed_uids", False))
+    counts["adopted"] = 0
+    kept = []
+    for o in occs:
+        fx = foreign.get(o.feed_uid) if o.feed_uid and o.feed_uid not in existing else None
+        if fx is None:
+            if o.feed_uid and o.feed_uid in foreign_twice:
+                log("info", "feed_uid_ambiguous calendar=%s uid=%s (several items hold it; skipped)" % (
+                    name, log_safe(o.feed_uid)))
+                continue
+            kept.append(o)
+            continue
+        if not adopt or fx.href != path + o.feed_uid + ".ics":
+            log("info", "feed_uid_taken calendar=%s uid=%s href=%s (an item not made by towncal has this "
+                "UID; %s)" % (name, log_safe(o.feed_uid), log_safe(fx.href[:200]),
+                              "adopt_feed_uids is off" if not adopt else "its file name is not <uid>.ics"))
+            continue
+        fx.managed, fx.raw, fx.keys = True, True, {o.key}
+        existing[fx.uid] = fx
+        del foreign[fx.uid]
+        unmanaged -= 1
+        counts["adopted"] += 1
+        log("info", "adopt calendar=%s uid=%s day=%s title=[%s] (same UID as the feed; taken over in place)" % (
+            name, log_safe(fx.uid), fx.day, log_safe(fx.title[:80])))
+        kept.append(o)
+    occs = kept
     ignore = frozenset(w.lower() for w in cal.get("match_ignore_words", []))
     occs = attach_rain_dates(occs, cal.get("rain_date_pattern", r"(?i)\s*[-:]?\s*\brain date\b.*$"), ignore)
     counts["discovered"] = len(occs)
@@ -2169,12 +2633,14 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
         if e.uid in used:                                   # two groups claimed one entry
             # a really different UID (day and title too; the old formula gave the same one)
             e.uid = hashlib.sha1(("%s|%s|%s|%s" % (name, grp.occs[0].key, e.day, e.title)).encode()).hexdigest()[:32]
+            e.raw_uid = False
             if e.uid in used:
                 log("warn", "uid_collision calendar=%s key=%s day=%s title=[%s] (skipped)" % (
                     name, grp.occs[0].key, e.day, e.title[:80]))
                 continue
         if not grp.uid and e.uid in existing:               # the key's UID is a past entry: new one
             e.uid = hashlib.sha1(("%s|%s|%s" % (name, grp.occs[0].key, e.day)).encode()).hexdigest()[:32]
+            e.raw_uid = False
         used.add(e.uid)
         ex = existing.get(e.uid)
         if e.status == "CANCELLED":
@@ -2227,7 +2693,8 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
     rc = 0
     for e, ex, patched in plan:
         try:
-            href = guard_href(path, item_href(path, e.uid) if not ex else ex.href)
+            href = guard_href(path, item_href(path, e.uid, e.raw_uid) if not ex else ex.href,
+                              e.uid if e.raw_uid else None)
         except ValueError:               # made by another client or renamed by the server
             log("warn", "foreign_href calendar=%s href=%s uid=%s (not ours to write; skipped)" % (
                 name, ex.href[:200] if ex else "-", e.uid))
@@ -2258,7 +2725,8 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
     level = "ok" if counts["write_errors"] == 0 else "warn"
     summary = " ".join("%s=%s" % (k, counts[k]) for k in (
         "duration_s", "sources_ok", "sources_failed", "sources_skipped", "discovered", "added", "updated",
-        "unchanged", "frozen", "held", "cancelled", "duplicates", "missing", "parse_errors", "conflicts", "write_errors"))
+        "unchanged", "frozen", "held", "cancelled", "duplicates", "missing", "parse_errors", "conflicts", "write_errors")
+        + (("adopted",) if counts["adopted"] else ()))
     log(level, "summary calendar=%s %s" % (name, summary))
     if not args.dry_run:
         cs["last_summary"] = counts
@@ -2330,7 +2798,9 @@ def load_config(path):
             if not re.fullmatch(r"[a-z0-9-]+", s.get("id", "")) or s["id"] in ids:
                 raise ValueError("source id %r invalid or used twice" % s.get("id"))
             ids.add(s["id"])
-            for k in ("sitemap_url", "feed_url", "base_url", "website"):
+            if s["type"] == "ics_feed" and not s.get("feed_url"):
+                raise ValueError("source %r: ics_feed needs feed_url" % s["id"])
+            for k in ("sitemap_url", "feed_url", "base_url", "website", "site_url"):
                 if k in s and not safe_url(s[k]):
                     raise ValueError("source %r: %s must be an http(s) URL with a host" % (s["id"], k))
             for k in ("exclude_title", "include_title", "exclude_category"):

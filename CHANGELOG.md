@@ -7,6 +7,22 @@ All notable changes to this project are written down here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
+### Added
+
+- Source type `ics_feed`: plain iCalendar (`.ics`) subscription feeds, fetched like every other
+  source (robots.txt, cache, conditional GET, size limit `max_feed_bytes`, public addresses only).
+  Start and end with time zones, UTC, floating and all-day dates; title, place, link,
+  description and `STATUS:CANCELLED`. Repeating events are expanded inside the horizon
+  (DAILY, WEEKLY, MONTHLY, YEARLY with INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY, BYMONTH;
+  EXDATE, RDATE, RECURRENCE-ID); any other rule is a parse error, never a guess.
+- `keep_uids` (source) and `adopt_feed_uids` (calendar): take over a calendar that a simple
+  importer filled with the feed's UIDs, in place and without duplicates; `keep_alarms` copies up
+  to three relative display alarms.
+- `robots_unavailable_ok` (source): a robots.txt that answers 5xx or not at all counts as no
+  rules for that source; it is asked once and does not block the host.
+
 ## [0.1.0] - 2026-12-20
 
 First public release. Since the first review copy (outside review, 2026-12-20) it also has the

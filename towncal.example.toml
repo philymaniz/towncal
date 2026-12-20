@@ -128,3 +128,13 @@ detail_max_age_hours = 72
 # type = "librarycalendar_json"
 # priority = 20
 # feed_url = "https://library.example.com/events/feed/json"
+
+# --- a plain iCalendar feed (a team's or school's .ics subscription link) ---------------------
+# [[calendar.source]]
+# id = "team"
+# name = "Exampleton Hawks schedule"
+# type = "ics_feed"
+# priority = 10
+# feed_url = "https://feeds.example.com/exampleton-hawks/schedule.ics"
+# site_url = "https://hawks.example.com/schedule"
+# keep_alarms = false
