@@ -9,12 +9,13 @@ own. towncal reads the event pages those sites already publish, keeps the events
 announced by several sites into one entry, and writes the result to a dedicated calendar on your
 CalDAV server. Subscribe to that calendar from your phone and the town's events are simply there.
 
-**Rec sports schedules too.** towncal is just as handy for your rec league. Most league sites
-(hockey, soccer, softball and so on) publish each team's schedule as an iCalendar feed. Add every
-team you play on as an `ics_feed` source of one calendar and all your games are in one place, for
-you, your family and your teammates to subscribe to. Set `past_days` and the final score the league
-adds to a game's title still arrives after the game; switch on `mirror_delete` and a game the
-league removes or reschedules does not linger (see "Supported sources" and "Mirror calendars").
+**Sports schedules too.** towncal is just as handy for sports. Most rec league sites (hockey,
+soccer, softball and so on) publish each team's schedule as an iCalendar feed, and so do
+professional leagues and their teams. Add every team you play on or follow as an `ics_feed` source
+and all the games are in one calendar (or one calendar each), for you, your family and your
+teammates to subscribe to. Set `past_days` and the final score added to a game's title still
+arrives after the game; switch on `mirror_delete` and a game that is removed or rescheduled does
+not linger (see "Supported sources" and "Mirror calendars").
 
 - One Python file, standard library only (Python 3.11+), POSIX (Linux, BSD, macOS).
 - Tested on: Ubuntu 24.04 with Python 3.12 (unit tests, offline runs) and Radicale 3.9 as the
