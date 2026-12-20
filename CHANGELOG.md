@@ -11,6 +11,8 @@ All notable changes to this project are written down here. The format follows
 
 - README: the introduction also names sports schedules as a use (rec league and professional
   team `ics_feed` feeds).
+- The one-line description (`pyproject.toml`, `towncal --help`) names sports schedules too:
+  "Local events and sports schedules in your own CalDAV calendar".
 
 ## [0.3.0] - 2026-12-20
 

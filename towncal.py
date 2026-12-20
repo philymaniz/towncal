@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 philymaniz
-"""towncal - keep public town and library events in your own CalDAV calendar.
+"""towncal - keep local events and sports schedules in your own CalDAV calendar.
 
 Reads public event sources (CivicPlus calendar pages, JSON-LD event pages from a sitemap, The
 Events Calendar REST API, LibraryMarket LibraryCalendar JSON feeds, plain iCalendar feeds), keeps
