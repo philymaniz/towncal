@@ -7,6 +7,11 @@ All notable changes to this project are written down here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- README: the introduction also names sports schedules as a use (rec league and professional
+  team `ics_feed` feeds).
+
 ## [0.3.0] - 2026-12-20
 
 ### Added
