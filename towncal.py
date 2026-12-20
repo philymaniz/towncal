@@ -13,8 +13,8 @@ hold several calendars (towns), each with its own collection, sources, filters a
 Usage:    towncal [--config FILE] run [--dry-run] [--calendar NAME] [--force] [--offline]
           towncal [--config FILE] provision [--dry-run] [--calendar NAME]
           towncal [--config FILE] status [--calendar NAME]
-Commands: run          fetch the sources, plan, write the changes (adds and updates only, never
-                       deletes)
+Commands: run          fetch the sources, plan, write the changes (adds and updates only; deletes
+                       only in a calendar with mirror_delete = true, see "Safety rules")
           provision    create the calendar collection (MKCALENDAR) or correct its name,
                        description, colour (PROPPATCH); never deletes anything
           status       print the saved state: last attempt/success, per-source health, last counts
@@ -26,10 +26,18 @@ Options:  --dry-run    fetch and plan, print what would change; no CalDAV writes
           --config     default $TOWNCAL_CONFIG, else ~/.config/towncal/towncal.toml
 
 Safety rules built in:
-- never DELETE: an event that disappears from a source is counted as "missing", nothing else;
+- never DELETE: an event that disappears from a source is counted as "missing", nothing else.
+  Special case, opt-in per calendar (mirror_delete = true): the calendar mirrors its sources
+  exactly; an entry made by towncal that no source lists any more is DELETED, but only in a run
+  where every source of the calendar was fetched and read fine (none failed, skipped, disabled,
+  empty, with parse errors or a suspicious drop; not --offline), within max_changes_per_run
+  together with the writes, never a frozen past entry; --dry-run lists the deletes ("WOULD
+  DELETE") and every delete is logged. Each run says on stderr and in an info line that the
+  calendar deletes;
 - writes only to <collection>/<32 hex>.ics inside the configured collection, and only to items that
   carry X-EVENT-SYNC-KEYS (made by this tool);
-- past events are frozen (not rewritten);
+- past events are frozen (not rewritten); past_days = N keeps the last N days current as well
+  (scores added to a game's title after it was played);
 - a source that suddenly returns nothing, or fails, changes nothing in the calendar;
 - more planned writes than max_changes_per_run (or max_initial_import on an empty calendar) -> no
   writes at all and a warning (override: --force);
@@ -64,7 +72,7 @@ import urllib.robotparser
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 PROJECT_URL = "https://github.com/philymaniz/towncal"  # goes into the User-Agent
 DEFAULT_USER_AGENT = "towncal/%s" % VERSION + (" (+%s)" % PROJECT_URL if PROJECT_URL else "")
 # Kept from the tool towncal grew out of, so that calendars written by it stay recognised:
@@ -1246,6 +1254,7 @@ ICS_MAX_BYTES = 5 * 1024 * 1024           # per feed (max_feed_bytes per source)
 ICS_MAX_INSTANCES = 500                   # occurrences of one recurring series inside the window
 ICS_MAX_STEPS = 20000                     # RRULE periods looked at per series (bounded work)
 SAFE_FEED_UID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+=-]{0,199}")
+PLAIN_ITEM_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+=-]{0,199}\.ics")   # adopt_any_file_name
 _ICS_KEY_UID = re.compile(r"[A-Za-z0-9._@+=-]{1,200}")
 _ICS_TRIGGER = re.compile(r"-P(\d+W|(\d+D)?(T(\d+H)?(\d+M)?(\d+S)?)?)")
 _ICS_DURATION = re.compile(r"\+?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?")
@@ -2321,6 +2330,12 @@ class CalDAV:
         _s, rh, _d = self.req("PUT", href, ical, h, ok=(201, 204))
         return rh.get("etag", "")
 
+    def delete(self, href, etag):
+        """Delete one item, only with If-Match on its etag (mirror_delete)."""
+        if not etag:
+            raise DavError("refusing a DELETE without an etag: %s" % href[:200])
+        self.req("DELETE", href, None, {"If-Match": etag}, ok=(200, 204))
+
 
 # ----------------------------------------------------------------------------------------------
 # state
@@ -2415,12 +2430,15 @@ def item_href(collection, uid, raw=False):
     return collection + uid + ".ics"
 
 
-def guard_href(collection, href, raw_uid=None):
+def guard_href(collection, href, raw_uid=None, any_name=False):
     """Safety check: only our 32-hex .ics files inside the managed collection may be written, and
-    for an entry with a kept feed UID (raw_uid) exactly <raw_uid>.ics."""
+    for an entry with a kept feed UID (raw_uid) exactly <raw_uid>.ics; with any_name
+    (adopt_any_file_name, an existing entry taken over in place) also another plain file name
+    directly in the collection."""
     rest = href[len(collection):] if href.startswith(collection) else None
     ok = rest is not None and (re.fullmatch(r"[0-9a-f]{32}\.ics", rest) or bool(
-        raw_uid and SAFE_FEED_UID.fullmatch(raw_uid) and rest == raw_uid + ".ics"))
+        raw_uid and SAFE_FEED_UID.fullmatch(raw_uid) and (
+            rest == raw_uid + ".ics" or (any_name and PLAIN_ITEM_NAME.fullmatch(rest)))))
     if not ok:
         raise ValueError("refusing to write outside the managed collection: %r" % href)
     return href
@@ -2454,6 +2472,11 @@ def provision(cal, dav, log, dry_run):
     return "unchanged"
 
 
+def delete_line(ex):
+    """One line of the delete plan (mirror_delete)."""
+    return "DELETE %s %s %s (in no source any more)" % (ex.day, log_safe(ex.title[:80]), ex.uid)
+
+
 def plan_line(e, ex, patched):
     """One printed plan line: ADD/UPDATE day time title (log-safe)."""
     return log_safe("%s %s %s %s%s" % ("UPDATE" if ex else "ADD", e.day, e.start.strftime("%H:%M") + "-" +
@@ -2472,8 +2495,17 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
     cs["last_attempt"] = iso(now_utc())
     counts = dict(discovered=0, added=0, updated=0, unchanged=0, frozen=0, cancelled=0, duplicates=0,
                   missing=0, held=0, parse_errors=0, conflicts=0, write_errors=0, sources_ok=0,
-                  sources_failed=0, sources_skipped=0)
+                  sources_failed=0, sources_skipped=0, deleted=0)
     unavailable = set()              # sources not read this run: their entries are held unchanged
+    mirror = cal.get("mirror_delete", False) is True
+    mirror_hold = []                 # why this run may not delete (mirror_delete)
+    if mirror:
+        print("WARNING: calendar %s has mirror_delete = true: a special case, it DELETES the entries "
+              "that no source lists any more (see the README, \"Mirror calendars\")" % name, file=sys.stderr)
+        log("info", "mirror_delete calendar=%s on (special case: entries that leave every source are "
+            "deleted after a run in which every source was read fine)" % name)
+        if getattr(args, "offline", False):
+            mirror_hold.append("offline")
 
     # 1. what is in the calendar now (the identity map lives in the entries themselves)
     try:
@@ -2517,10 +2549,14 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
         existing[ex.uid] = ex
     for u in foreign_twice:
         foreign.pop(u, None)
+    first_import = not existing          # nothing of ours yet: a takeover counts as the first import
 
     # 2. sources
     today = today or dt.datetime.now(tz).date()
     horizon = today + dt.timedelta(days=int(cal.get("horizon_days", 400)))
+    # past_days: the last N days are read and kept current like the future (a
+    # score added to a game's title the day after); entries before keep_from are frozen history
+    keep_from = today - dt.timedelta(days=int(cal.get("past_days", 0)))
     # per source: skip it while backing off, fetch and parse it, then record success or failure in the
     # state (failures back off exponentially, up to 24 h) and collect its occurrences
     occs = []
@@ -2529,6 +2565,8 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
         sid = src["id"]
         ss = cs["sources"].setdefault(sid, {"failures": 0})
         if src.get("enabled", True) is False:
+            if mirror:
+                mirror_hold.append("source %s disabled" % sid)
             continue
         if not args.force and ss.get("next_try", 0) > clock():
             counts["sources_skipped"] += 1
@@ -2537,7 +2575,7 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
                 name, sid, ss.get("failures", 0), time.strftime("%H:%M", time.localtime(ss["next_try"]))))
             continue
         filt = Filters(cal.get("filters"), src)
-        ctx = Ctx(fetcher, tz, today, horizon, filt.keep, log=log)
+        ctx = Ctx(fetcher, tz, keep_from, horizon, filt.keep, log=log)
         # fetch; an empty or mostly unreadable result counts as a failure of the source
         err = None
         try:
@@ -2572,6 +2610,11 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
         if last_seen >= 5 and ctx.items_seen < last_seen * 0.3:
             log("warn", "source_suspicious calendar=%s source=%s items=%d before=%d (big drop; nothing is "
                 "deleted, check the source)" % (name, sid, ctx.items_seen, last_seen))
+            mirror_hold.append("source %s dropped from %d to %d items" % (sid, last_seen, ctx.items_seen))
+        if ctx.items_seen == 0:
+            mirror_hold.append("source %s empty" % sid)
+        if ctx.parse_errors:
+            mirror_hold.append("source %s has %d parse errors" % (sid, ctx.parse_errors))
         if ctx.parse_errors:
             log("warn" if ctx.parse_errors >= 3 else "info", "parse_errors calendar=%s source=%s count=%d of=%d"
                 % (name, sid, ctx.parse_errors, ctx.items_seen))
@@ -2594,6 +2637,7 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
     # rewritten from the feed; the migration off an older importer); without it the occurrence is
     # skipped, so nothing is written twice and no foreign item is overwritten
     adopt = bool(cal.get("adopt_feed_uids", False))
+    any_name = adopt and cal.get("adopt_any_file_name", False) is True   # file not <uid>.ics
     counts["adopted"] = 0
     kept = []
     for o in occs:
@@ -2605,7 +2649,8 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
                 continue
             kept.append(o)
             continue
-        if not adopt or fx.href != path + o.feed_uid + ".ics":
+        if not adopt or (fx.href != path + o.feed_uid + ".ics" and not (
+                any_name and fx.href.startswith(path) and PLAIN_ITEM_NAME.fullmatch(fx.href[len(path):]))):
             log("info", "feed_uid_taken calendar=%s uid=%s href=%s (an item not made by towncal has this "
                 "UID; %s)" % (name, log_safe(o.feed_uid), log_safe(fx.href[:200]),
                               "adopt_feed_uids is off" if not adopt else "its file name is not <uid>.ics"))
@@ -2623,7 +2668,7 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
     occs = attach_rain_dates(occs, cal.get("rain_date_pattern", r"(?i)\s*[-:]?\s*\brain date\b.*$"), ignore)
     counts["discovered"] = len(occs)
     groups, counts["duplicates"] = group_occs(occs, existing, float(cal.get("match_threshold", 0.6)), ignore,
-                                              today=today, log=log)
+                                              today=keep_from, log=log)
     prio = {s["id"]: int(s.get("priority", 0)) for s in cal["source"]}
     # one calendar entry per group; plan only entries that are new or whose content hash changed
     plan, used = [], set()
@@ -2645,7 +2690,7 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
         ex = existing.get(e.uid)
         if e.status == "CANCELLED":
             counts["cancelled"] += 1
-        if ex and ex.day and ex.day < today:
+        if ex and ex.day and ex.day < keep_from:
             counts["frozen"] += 1                           # past entries are history: leave them
             continue
         down = {k.split(":")[0] for k in ex.keys} & unavailable if ex else set()
@@ -2656,45 +2701,63 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
             p = grp.occs[0]
             want = ICAL_STATUS.get(e.status, "CONFIRMED")
             if e.status in ("CANCELLED", "POSTPONED") and p.priority > max(prio.get(x, 0) for x in down) \
-                    and ex.status != want and ex.text and e.day >= today:
+                    and ex.status != want and ex.text and e.day >= keep_from:
                 plan.append((e, ex, status_patch(ex, e, p.source_name, sorted(down))))
                 continue
             counts["held"] += 1
             continue
-        if e.day < today:
+        if e.day < keep_from:
             continue
         h = content_hash(event_props(e, tzid))
         if ex and ex.hash == h:
             counts["unchanged"] += 1
             continue
         plan.append((e, ex, None))
-    # entries whose source is healthy but no longer lists them: log only, never delete
+    # entries whose source is healthy but no longer lists them: log only, never delete; with
+    # mirror_delete they are deleted when every source was read fine this run
     seen_keys = {o.key for o in occs}
     ok_sources = {s["id"] for s in cal["source"] if cs["sources"].get(s["id"], {}).get("failures", 1) == 0}
+    if mirror:
+        if counts["sources_failed"] or counts["sources_skipped"]:
+            mirror_hold.append("%d sources failed, %d skipped" % (counts["sources_failed"], counts["sources_skipped"]))
+        if not cal["source"] or counts["sources_ok"] != len(cal["source"]):
+            mirror_hold.append("not every source was read (%d of %d)" % (counts["sources_ok"], len(cal["source"])))
+    deletes, held_back = [], 0
     for ex in existing.values():
-        if ex.uid in used or not ex.day or ex.day < today:
+        if ex.uid in used or not ex.day or ex.day < keep_from:
             continue
+        if mirror and not (ex.keys & seen_keys):
+            if not mirror_hold:
+                deletes.append(ex)
+                continue
+            held_back += 1
         if any(k.split(":")[0] in ok_sources for k in ex.keys) and not (ex.keys & seen_keys):
             counts["missing"] += 1
             log("info", "missing calendar=%s uid=%s day=%s title=[%s] (kept; disappearing from a source is "
                 "not a cancellation)" % (name, ex.uid, ex.day, ex.title[:80]))
 
+    if held_back:
+        log("info", "mirror_delete_held calendar=%s entries=%d (no source lists them, but this run may not "
+            "delete: %s)" % (name, held_back, "; ".join(mirror_hold)[:300]))
+
     # 4. safety limit, then write
-    limit = int(cal.get("max_initial_import", 200) if not existing else cal.get("max_changes_per_run", 60))
-    if len(plan) > limit and not args.force:
+    limit = int(cal.get("max_initial_import", 200) if first_import else cal.get("max_changes_per_run", 60))
+    if len(plan) + len(deletes) > limit and not args.force:
         if args.dry_run:                 # show the plan first: a first dry run is how users start
             for e, ex, patched in plan:
                 print("WOULD " + plan_line(e, ex, patched))
+            for ex in deletes:
+                print("WOULD " + delete_line(ex))
         log("warn", "too_many_changes calendar=%s planned=%d limit=%d (no writes; check the sources, then "
-            "run with --force)" % (name, len(plan), limit))
-        cs["last_plan_blocked"] = len(plan)
+            "run with --force)" % (name, len(plan) + len(deletes), limit))
+        cs["last_plan_blocked"] = len(plan) + len(deletes)
         return 1, counts
     # write the plan one entry at a time; a conflict is retried next run, a write error sets rc 1
     rc = 0
     for e, ex, patched in plan:
         try:
             href = guard_href(path, item_href(path, e.uid, e.raw_uid) if not ex else ex.href,
-                              e.uid if e.raw_uid else None)
+                              e.uid if e.raw_uid else None, any_name=any_name and ex is not None)
         except ValueError:               # made by another client or renamed by the server
             log("warn", "foreign_href calendar=%s href=%s uid=%s (not ours to write; skipped)" % (
                 name, ex.href[:200] if ex else "-", e.uid))
@@ -2718,6 +2781,34 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
             counts["write_errors"] += 1
             rc = 1
             log("warn", "write_failed calendar=%s uid=%s error=[%s]" % (name, e.uid, err))
+    # mirror_delete: our entries that no source lists any more (guards checked above), one at a time
+    for ex in deletes:
+        try:
+            href = guard_href(path, ex.href, ex.uid if ex.raw else None, any_name=any_name)
+        except ValueError:
+            log("warn", "foreign_href calendar=%s href=%s uid=%s (not ours to delete; skipped)" % (
+                name, ex.href[:200], ex.uid))
+            continue
+        print(("WOULD " if args.dry_run else "") + delete_line(ex))
+        if args.dry_run:
+            counts["deleted"] += 1
+            continue
+        try:
+            dav.delete(href, ex.etag)
+            counts["deleted"] += 1
+            log("info", "delete calendar=%s uid=%s day=%s title=[%s] (mirror_delete: in no source any more)" % (
+                name, log_safe(ex.uid), ex.day, log_safe(ex.title[:80])))
+        except DavConflict:
+            counts["conflicts"] += 1
+            log("info", "conflict calendar=%s uid=%s (changed meanwhile; not deleted, retried next run)" % (
+                name, ex.uid))
+        except DavAuthError as err:
+            log("crit", "caldav_auth calendar=%s error=[%s]" % (name, err))
+            return 2, counts
+        except DavError as err:
+            counts["write_errors"] += 1
+            rc = 1
+            log("warn", "write_failed calendar=%s uid=%s error=[%s] (delete)" % (name, ex.uid, err))
     if unmanaged:
         log("info", "unmanaged_items calendar=%s count=%d (not ours, never touched)" % (name, unmanaged))
     # summary line for the log and the state file
@@ -2726,7 +2817,7 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
     summary = " ".join("%s=%s" % (k, counts[k]) for k in (
         "duration_s", "sources_ok", "sources_failed", "sources_skipped", "discovered", "added", "updated",
         "unchanged", "frozen", "held", "cancelled", "duplicates", "missing", "parse_errors", "conflicts", "write_errors")
-        + (("adopted",) if counts["adopted"] else ()))
+        + (("adopted",) if counts["adopted"] else ()) + (("deleted",) if mirror else ()))
     log(level, "summary calendar=%s %s" % (name, summary))
     if not args.dry_run:
         cs["last_summary"] = counts
@@ -2791,6 +2882,14 @@ def load_config(path):
         names.add(c["name"])
         check_collection_path(c["collection"])
         ZoneInfo(c["timezone"])                       # unknown zone -> error now, not mid-run
+        for k in ("mirror_delete", "adopt_any_file_name", "adopt_feed_uids"):
+            if k in c and not isinstance(c[k], bool):
+                raise ValueError("calendar %r: %s must be true or false" % (c["name"], k))
+        if c.get("adopt_any_file_name") and not c.get("adopt_feed_uids"):
+            raise ValueError("calendar %r: adopt_any_file_name needs adopt_feed_uids" % c["name"])
+        pd = c.get("past_days", 0)
+        if not isinstance(pd, int) or isinstance(pd, bool) or not 0 <= pd <= 3660:
+            raise ValueError("calendar %r: past_days must be a whole number 0..3660" % c["name"])
         ids = set()
         for s in c.get("source") or []:
             if s.get("type") not in ADAPTERS:

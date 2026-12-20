@@ -7,6 +7,27 @@ All notable changes to this project are written down here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
+### Added
+
+- `mirror_delete = true` (calendar, default off): opt-in special case for a calendar that must
+  mirror its sources exactly. An entry towncal made that no source lists any more is deleted
+  (conditional DELETE), only in a run in which every source was read fine (none failed, skipped,
+  disabled, empty, with parse errors or a suspicious drop; not `--offline`), within
+  `max_changes_per_run`, never another client's item or frozen history. `--dry-run` lists the
+  deletes, each delete is logged, and every run warns on stderr and in an info line.
+- `past_days = N` (calendar): the last N days are kept current as well (scores added to a
+  game's title after it was played); older entries stay frozen.
+- `adopt_any_file_name = true` (calendar, with `adopt_feed_uids`): take over an older
+  importer's item in place also when its file name is not `<UID>.ics`.
+- Config check: these keys must be booleans / a whole number 0..3660.
+
+### Changed
+
+- A takeover run (no entries of towncal's yet, items adopted from an older importer) counts as
+  the first import: its limit is `max_initial_import`.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

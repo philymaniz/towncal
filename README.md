@@ -14,7 +14,8 @@ CalDAV server. Subscribe to that calendar from your phone and the town's events 
   CalDAV server (integration test); the CI runs the unit tests on Python 3.11, 3.13 and 3.14. Other POSIX systems and CalDAV servers should work but have
   not been tested yet; reports are welcome.
 - Run it from cron or a systemd timer, a few times a day.
-- It only adds and updates its own entries. It never deletes anything (see "Safety rules").
+- It only adds and updates its own entries. It never deletes anything, unless you switch on the
+  opt-in special case `mirror_delete` for a calendar (see "Mirror calendars").
 
 ```
 towncal run --dry-run     # fetch, plan, print what would change; writes nothing (also before provision)
@@ -51,7 +52,8 @@ towncal status            # last runs, per-source health
 
 ## Safety rules
 
-These are built in, not settings:
+These are built in, not settings (the one exception is the opt-in `mirror_delete`, see "Mirror
+calendars"):
 
 - **Never deletes.** An event that disappears from a source is only counted as `missing`. A
   cancellation is shown only when a source says so: the title gets `CANCELLED: ` and the status
@@ -195,9 +197,12 @@ commented example with every setting.
 | `match_threshold` | 0.6 | Title similarity at which two sources' events on one day are one event |
 | `match_ignore_words` | `[]` | Words left out of that comparison (the town's name, which is in every title) |
 | `max_changes_per_run` | 60 | Write limit per run (see "Safety rules") |
-| `max_initial_import` | 200 | Write limit when the calendar is still empty |
+| `max_initial_import` | 200 | Write limit when the calendar holds no entries of towncal's yet (also a takeover run, see below) |
 | `default_duration_minutes` | 60 | Length of an event with a start time but no end |
 | `rain_date_pattern` | `(?i)\s*[-:]?\s*\brain date\b.*$` | Title part that marks a rain date |
+| `past_days` | 0 | The last N days are read and kept current too (a score added to a game's title after it was played); older entries stay frozen. 0..3660 |
+| `mirror_delete` | false | **Special case, deletes.** See "Mirror calendars" |
+| `adopt_feed_uids`, `adopt_any_file_name` | false | Taking over an older importer's items, see below |
 
 `[calendar.filters]`: `exclude_title`, `include_title` (wins over exclude) and `exclude_category`,
 lists of Python regexes. Each source may add its own `exclude_title` / `include_title` /
@@ -228,6 +233,30 @@ touched (logged as `feed_uid_taken` / `feed_uid_ambiguous`). Items that are not 
 as they are. Run `towncal run --dry-run` first and stop the old importer before the real run: one
 writer per calendar.
 
+If the old importer used other file names than `<UID>.ics`, set `adopt_any_file_name = true` as
+well: an item with the feed's UID under any plain file name directly in the collection is then
+taken over in place (still only when exactly one item has that UID).
+
+## Mirror calendars (`mirror_delete`)
+
+`mirror_delete = true` on a calendar is a special case for a calendar that must show exactly what
+its sources list, for example a published team schedule from which games are removed. It is off
+by default; leave it off for a normal town calendar. With it on, an entry that towncal made and
+that no source lists any more is **deleted** (conditional DELETE on its current ETag), but only:
+
+- in a run in which every source of the calendar was fetched and read fine: none failed, was
+  skipped by its back-off, is disabled, came back empty, had parse errors or dropped suspiciously,
+  and the run is not `--offline`. Otherwise the deletes wait for a good run (an info line
+  `mirror_delete_held` says why);
+- for its own entries (with `X-EVENT-SYNC-KEYS`), never for items another client made;
+- for entries from today on, or within `past_days`; older history is frozen and never deleted;
+- within `max_changes_per_run`, counted together with the writes.
+
+`towncal run --dry-run` lists each delete as `WOULD DELETE ...`; a real run prints `DELETE ...`
+and logs an info line `delete calendar=... uid=... day=... title=[...]` for each. Every run of
+such a calendar prints a warning on stderr and logs an info line `mirror_delete calendar=... on`.
+To stop deleting, remove the key or set it to false.
+
 ## Logging
 
 Every line goes to stderr as `towncal: level=<ok|info|warn|crit> <event> key=value ...`; a summary
@@ -246,6 +275,8 @@ reports are welcome (`CONTRIBUTING.md`).
 ```
 python3 -m unittest discover -s tests
 ```
+
+`tests/test_mirror_delete.py` has one test per `mirror_delete` guard.
 
 The tests need no network: the sources are served by a fake transport with made-up pages in the
 shapes the real platforms use, and CalDAV by an in-memory server behind the real client.

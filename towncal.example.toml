@@ -36,6 +36,10 @@ match_threshold = 0.6      # title similarity at which two sources' events on on
 match_ignore_words = ["exampleton"]          # words that say nothing about the event (the town's name)
 max_changes_per_run = 60   # more planned writes -> no writes, warn (run --force after checking)
 max_initial_import = 200
+# past_days = 0           # keep the last N days current too (scores added after a game)
+# mirror_delete = false   # SPECIAL CASE: true DELETES entries no source lists any more
+#                         # (only after a run where every source was read fine; see README
+#                         # "Mirror calendars"). Leave it off for a town calendar.
 default_duration_minutes = 60
 rain_date_pattern = '(?i)\s*[-:]?\s*\brain date\b.*$'
 

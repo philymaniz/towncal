@@ -219,6 +219,15 @@ class Dav:
             et = '"e%d"' % self.n
             self.items[path] = (et, body)
             return (204 if cur else 201), {"etag": et}, b""
+        if method == "DELETE":           # mirror_delete only
+            assert path.startswith(COLL), path
+            cur = self.items.get(path)
+            if not cur:
+                return 404, {}, b""
+            if headers.get("If-Match") != cur[0]:
+                return 412, {}, b""
+            del self.items[path]
+            return 204, {}, b""
         raise AssertionError("unexpected method %s" % method)
 
     def get(self, uid_part):
