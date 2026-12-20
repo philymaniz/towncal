@@ -1,0 +1,32 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run the tests (no network needed)
+        run: python -m unittest discover -s tests -v
+      - name: Command line and offline dry run with the example config
+        run: |
+          python -m pip install .
+          towncal --help
+          mkdir -p "$RUNNER_TEMP/state"
+          sed -e "s#~/.local/state/towncal#$RUNNER_TEMP/state#" -e "/^password_file/d" \
+            towncal.example.toml > "$RUNNER_TEMP/towncal.toml"
+          rc=0; TOWNCAL_PASSWORD=unused towncal --config "$RUNNER_TEMP/towncal.toml" run --dry-run --offline || rc=$?
+          echo "exit code $rc (1 or 2 = nothing cached, no CalDAV server: expected here; 3 = crash)"
+          test "$rc" -le 2

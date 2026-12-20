@@ -1,0 +1,130 @@
+# towncal example configuration.
+#
+# Copy it to ~/.config/towncal/towncal.toml (or point --config / $TOWNCAL_CONFIG at it) and
+# replace the made-up town "Exampleton" and every example.org / example.com URL with your own
+# town's sources: see README.md "Supported sources". Check each site's robots.txt and terms first.
+# Test with:  towncal run --dry-run
+# No secrets in this file: the CalDAV password is in password_file (mode 0600) or in the
+# environment variable named by password_env.
+
+[global]
+caldav_url = "http://127.0.0.1:5232"          # the CalDAV server (Radicale's default address here)
+caldav_user = "towncal"
+password_file = "~/.config/towncal/caldav.pass" # chmod 600; or leave this out and set TOWNCAL_PASSWORD
+# password_env = "TOWNCAL_PASSWORD"
+state_dir = "~/.local/state/towncal"           # state.json, HTTP cache, lock file
+# user_agent = "towncal/0.1.0 (+https://your-site.example/contact)"   # default: towncal/<version>
+timeout = 30
+min_delay = 3              # seconds between requests to one site (robots.txt Crawl-delay wins if longer)
+source_alert_after = 4     # consecutive failures of one source before a warn line (then every 4th)
+caldav_alert_after = 2     # consecutive runs without CalDAV before a warn line
+# allow_private_hosts = []   # source hosts that may resolve to a private/local address (intranet)
+syslog = false             # true: also send the log lines to the local syslog
+syslog_tag = "towncal"
+syslog_facility = "user"
+
+# ---------------------------------------------------------------------------------------------
+[[calendar]]
+name = "exampleton-events"
+collection = "/towncal/exampleton-events/"   # /<user>/<calendar>/ on Radicale; any path on other servers
+display_name = "Exampleton Events"
+description = "Public community events in Exampleton, synchronized automatically."
+color = "#2E7D32FF"
+timezone = "America/Chicago"                 # the IANA time zone of the town
+horizon_days = 400
+match_threshold = 0.6      # title similarity at which two sources' events on one day are one event
+match_ignore_words = ["exampleton"]          # words that say nothing about the event (the town's name)
+max_changes_per_run = 60   # more planned writes -> no writes, warn (run --force after checking)
+max_initial_import = 200
+default_duration_minutes = 60
+rain_date_pattern = '(?i)\s*[-:]?\s*\brain date\b.*$'
+
+[calendar.filters]
+# Regexes on the title (and category). include_title wins over exclude_title.
+exclude_title = [
+  '(?i)\bmeeting\b', '(?i)\bhearing\b', '(?i)\bboard of\b', '(?i)\bwork session\b',
+  '(?i)\bzoning\b', '(?i)\bplanning board\b', '(?i)\bbudget\b', '(?i)\belection\b',
+  '(?i)\bgarbage\b', '(?i)\brecycl', '(?i)\bsanitation\b', '(?i)\bleaf (pick|collect)',
+  '(?i)\bbulk (pick|collect)', '(?i)\bstreet sweep', '(?i)\bparking\b', '(?i)\bsnow (emergency|removal)\b',
+  '(?i)\boffices? closed\b', '(?i)\bclosed\b', '(?i)\bclosure\b', '(?i)\bholiday schedule\b',
+  '(?i)\bdeadline\b', '(?i)\btax\b', '(?i)\bpermit\b',
+  '(?i)\blessons (begin|end|start)\b', '(?i)\bcamp (begins|ends|starts)\b',
+  '(?i)\bpool (opens|closes)\b', '(?i)\bregistration (opens|closes|begins)\b',
+  # bare public-holiday entries (town calendars often list them as office notices); whole title
+  # only, so "Memorial Day Parade" or "Christmas Tree Lighting" are still kept
+  '(?i)^\s*(christmas (eve|day)|new year.?s (eve|day)|thanksgiving( day)?|independence day|fourth of july|labor day|memorial day|veterans.? day|columbus day|indigenous peoples.? day|presidents.? day|(dr\.? )?martin luther king.*day|juneteenth|good friday|election day|lincoln.?s birthday|washington.?s birthday)\s*(observed|\(observed\))?\s*$',
+]
+include_title = []
+exclude_category = ['(?i)meeting', '(?i)holiday']
+
+# --- the organizer of the town festivals: most authoritative for its own events --------------
+[[calendar.source]]
+id = "festivals"
+name = "Exampleton Festivals (organizer)"
+type = "jsonld_sitemap"
+priority = 30
+sitemap_url = "https://events.example.org/event-pages-sitemap.xml"
+organizer = "Exampleton Festivals"
+page_max_age_hours = 12    # pages also refetched when the sitemap lastmod is newer
+skip_lastmod_older_than_days = 400
+use_offers = false         # true: take the admission price from the JSON-LD "offers"
+use_description = true     # false: leave the description out (it is still read for daily hours)
+# allowed_hosts = []        # other hosts whose pages the sitemap may list (default: its own host only)
+# max_pages = 300           # pages read per run at most
+# max_events_per_page = 50
+
+# --- the public library (LibraryMarket LibraryCalendar JSON feed) ----------------------------
+[[calendar.source]]
+id = "library"
+name = "Exampleton Public Library"
+type = "librarycalendar_json"
+priority = 20
+feed_url = "https://library.example.org/events/feed/json"
+organizer = "Exampleton Public Library"
+venue = "Exampleton Public Library"
+address = "1 Library Lane, Exampleton, ST 00000"
+include_program_types = ["Family Events", "Performances", "Films", "Lecture"]
+
+# --- the chamber of commerce (WordPress with The Events Calendar) -----------------------------
+[[calendar.source]]
+id = "chamber"
+name = "Exampleton Chamber of Commerce"
+type = "tribe_events"
+priority = 20
+base_url = "https://chamber.example.com"
+organizer = "Exampleton Chamber of Commerce"
+times_are_local = true     # read the local clock times (start_date); false: the API's UTC times
+max_pages = 5
+allow_empty = true         # this site often has no upcoming events; an empty answer is normal
+exclude_title = ['^Chamber ', '(?i)\bmembers?\b', '(?i)\bnetworking\b', '(?i)\bribbon cutting\b']
+
+# --- the town government (CivicPlus calendar list pages) --------------------------------------
+[[calendar.source]]
+id = "town"
+name = "Town of Exampleton"
+type = "civicplus_calendar"
+priority = 10
+base_url = "https://www.example.org"
+website = "https://www.example.org/events"
+organizer = "Town of Exampleton"
+months_ahead = 4
+detail_pages = true
+detail_max_age_hours = 72
+# calendar id (CID) -> category name; only these calendars are read (leave out meetings, holidays)
+[calendar.source.categories]
+23 = "Concerts"
+25 = "Town Events"
+28 = "Recreation"
+
+# --- a second town: its own collection, filters, sources and state ----------------------------
+# [[calendar]]
+# name = "otherburg-events"
+# collection = "/towncal/otherburg-events/"
+# display_name = "Otherburg Events"
+# timezone = "America/Chicago"
+# [[calendar.source]]
+# id = "library"
+# name = "Otherburg Library"
+# type = "librarycalendar_json"
+# priority = 20
+# feed_url = "https://library.example.com/events/feed/json"

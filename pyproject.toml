@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "towncal"
+version = "0.1.0"
+description = "Keep public town and library events in your own CalDAV calendar"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "philymaniz" }]
+keywords = ["caldav", "calendar", "events", "icalendar", "radicale", "civicplus", "library"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Topic :: Office/Business :: Scheduling",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/philymaniz/towncal"
+Issues = "https://github.com/philymaniz/towncal/issues"
+Changelog = "https://github.com/philymaniz/towncal/blob/main/CHANGELOG.md"
+
+[project.scripts]
+towncal = "towncal:cli"
+
+[tool.setuptools]
+py-modules = ["towncal"]

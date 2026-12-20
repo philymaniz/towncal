@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+/build/
+/dist/
+*.egg-info/
+.venv/
+venv/
+
+# your own configuration and secrets (the example config is towncal.example.toml)
+towncal.toml
+*.local.toml
+.env*
+*.pass
+*.password
+*.secret
+
+# run-time files
+state/
+state.json
+http-cache/
+*.lock
+*.log
+*.ics
