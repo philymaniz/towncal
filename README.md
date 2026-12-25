@@ -30,6 +30,7 @@ towncal run --dry-run     # fetch, plan, print what would change; writes nothing
 towncal provision         # create the calendar collection on the CalDAV server
 towncal run               # fetch and write the changes
 towncal status            # last runs, per-source health
+towncal discover URL      # which source types fit a website? prints config blocks to paste
 ```
 
 ## How it works
@@ -104,9 +105,20 @@ calendar (on Radicale: a `[rights]` section for that user and collection).
 
 ## Supported sources
 
-towncal reads five kinds of event sources. Many town halls, libraries and chambers of commerce use
-one of these platforms, and many teams, clubs and schools publish a plain iCalendar feed. To find out which, open the site's events page and look at the URL and the
-page source.
+Many town halls, libraries and chambers of commerce use one of these platforms, and many teams, clubs
+and schools publish a plain iCalendar feed. To find out which, let towncal look:
+
+```
+towncal discover https://www.example.gov/          # --timezone ZONE if it is not America/New_York
+```
+
+It reads the page (from a home page also up to three of its calendar pages), tries the types that fit
+with one short read each, and prints a `[[calendar.source]]` block for each one that works, with the
+number of events and a few titles. It needs no config and changes nothing. Compare the titles with the
+site before you paste a block. It obeys robots.txt and the pause that a site asks for, so it can take a
+few minutes. It does not know `mlb_schedule` and `nhl_schedule`, and it cannot see what a page builds
+with scripts only. When it finds nothing, open the site's events page and look at the URL and the page
+source:
 
 | `type` | Platform | How to recognise it and what to put in the config |
 |---|---|---|
@@ -115,14 +127,82 @@ page source.
 | `tribe_events` | WordPress with The Events Calendar (StellarWP) | `https://<site>/wp-json/tribe/events/v1/events` returns JSON. Set `base_url` to the site's root. Some sites label local times as UTC; keep `times_are_local = true` unless the times come out wrong. |
 | `ics_feed` | Any plain iCalendar (`.ics`) subscription feed: sports schedules, school calendars, club calendars | The "subscribe" or "add to calendar" link of the site (`webcal://` becomes `https://`). Set `feed_url`. Each VEVENT becomes an entry: start and end (time zones, UTC, all-day dates; an all-day event over several days becomes one entry per day), title, place, link, description and `STATUS:CANCELLED`. Repeating events (RRULE) are expanded inside the horizon; see below. |
 | `librarycalendar_json` | LibraryMarket LibraryCalendar (many public libraries) | Event pages look like `https://<name>.librarycalendar.com/event/<id>` (or the library's own domain). The JSON feed is `/events/feed/json` on the same host. Set `feed_url`, and `include_program_types` to the program types you want (the names shown in the site's filter). |
+| `communico` | Communico (public libraries) | The events page is at `https://<name>.libnet.info/events`. Set `base_url` to `https://<name>.libnet.info`. For one branch only: `only_venue = ['(?i)^north branch']`. |
+| `bibliocommons` | BiblioCommons (public libraries) | The events page is at `https://<client>.bibliocommons.com/events`. Set `client`. A big library has hundreds of events a week: use `only_venue` for your branch and a small `days_ahead`. Some libraries refuse programs; leave those alone. |
+| `localist` | Localist (universities, city guides) | `https://<site>/api/2/events` returns JSON. Set `base_url` to the site's root. An event over several days becomes one entry per day. |
+| `revize_calendar` | Revize municipal websites | The page source names `revize.com` and has a line `RZ.webspace = "<name>"`. Set `base_url` to the site's root and `webspace` to that name. The whole calendar, with its past, comes as one file (some megabytes on an old site). |
+| `libcal` | LibCal by Springshare (public and university libraries) | The calendar is at `https://<name>.libcal.com/`. Set `base_url` to that address. All public calendars of the library are read; for one of them set `calendar_id` to its number (the `cal[]=` or `cid=` number in the links of the calendar page). For one branch: `only_venue = ['(?i)^central']`. The staff contact and the number of free seats are not copied. |
+| `assabet` | Assabet Interactive (public libraries, mostly New England) | The calendar is at `https://<client>.assabetinteractive.com/calendar/`. Set `client`. One page is read per month. |
+| `recdesk` | RecDesk (town recreation departments) | The calendar is at `https://<client>.recdesk.com/Community/Calendar`. Set `client`. Taken are the programs (classes, trips, camps). Bookings of halls and fields can carry the names of private people and are left out; the log line `recdesk_skipped` shows their letters, and `event_types = ['P', 'X']` would add type `X`. Private items and items of a member are never taken. |
+| `apptegy` | Apptegy (websites of schools and school districts) | The page source of the school's events page names `thrillshare.com/api/v4/o/<number>/cms/events`; `towncal discover` finds the number. Set `organization` to it and `website` to the events page (the events have no pages of their own). |
+| `mlb_schedule` | Major League Baseball, one team | Set `team` to the team's number: open `https://statsapi.mlb.com/api/v1/teams?sportId=1` in a browser and look for its `id` (Boston is 111). The service is for personal, non-commercial use. Home games only: `only_venue = ['^Fenway Park$']`. |
+| `nhl_schedule` | National Hockey League, one team | Set `team` to the team's three letters as in its scores ("BOS"). |
+| `jsonld_page` | Any events page that carries the schema.org `Event` data of all its events | As for `jsonld_sitemap`, but the data is in the source of the list page itself. Set `page_url`. Only that one page is read. |
+| `rss_feed` | RSS and Atom feeds whose items are events | Set `feed_url`. See "Feeds and open data" below for where the day of the event comes from. |
+| `json_feed` | Any address that answers with a JSON list of events, for example open-data portals (Socrata, ArcGIS) | Set `url` and name the fields. See "Feeds and open data" below. |
+
+**Public meetings** (council, committees, boards) come from platforms of their own. Give them a
+calendar of their own without the example filters: those leave out everything called a meeting.
+Every entry has the category "Public meeting", and a cancelled meeting is marked as cancelled. To
+follow only some boards, use `only_title`, for example `only_title = ['(?i)council', '(?i)school board']`.
+
+| `type` | Platform | How to recognise it and what to put in the config |
+|---|---|---|
+| `legistar` | Legistar (Granicus) | The meeting calendar is at `https://<client>.legistar.com/Calendar.aspx`. Set `client`. A few towns answer only with an access token; those cannot be read. |
+| `civicclerk` | CivicClerk (CivicPlus) | The meeting portal is at `https://<client>.portal.civicclerk.com`. Set `client`. The entries link to the portal, not to the single meeting. |
+| `escribe` | eSCRIBE | The meeting calendar is at `https://pub-<client>.escribemeetings.com`. Set `client` (without `pub-`). |
+| `iqm2` | IQM2, also called Accela Meeting Portal | The meeting calendar is at `https://<client>.iqm2.com/Citizens/Calendar.aspx`. Set `client`. These sites ask for 60 seconds between two requests, so the source takes a minute. |
 
 **Repeating events in `ics_feed`.** A series is expanded in its own time zone inside today and
 `horizon_days` (FREQ DAILY, WEEKLY, MONTHLY and YEARLY with INTERVAL, COUNT, UNTIL, BYDAY with
-ordinals, BYMONTHDAY, BYMONTH; EXDATE, RDATE and changed or cancelled single instances via
+ordinals, BYMONTHDAY, BYMONTH, BYSETPOS for monthly and yearly rules; BYDAY with DAILY or with BYMONTHDAY narrows the days; EXDATE, RDATE and changed or cancelled single instances via
 RECURRENCE-ID), at most 500 instances per series. Each instance is its own entry with the key
 `<source id>:<UID>/<YYYYMMDD>`, so merging, cancellations and the frozen past work as for every
-other source. A rule with other parts (BYSETPOS, BYHOUR, HOURLY and so on) is not guessed: that
+other source. A rule with other parts (BYHOUR, BYWEEKNO, HOURLY and so on) is not guessed: that
 event is counted as a parse error and logged.
+
+**Feeds and open data.** `rss_feed`: the publishing date of a feed item is normally not the day of
+the event, so towncal looks for a field with the event's own date (`startdate`, `dtstart`,
+CivicPlus' `EventDates` and similar). When a feed has none, the run says so and you set
+`date_from`: `"title"` ("Dec 24, 2026: Concert"), `"description"` (Trumba: the text starts with the
+date), `"published"` (Localist: the publishing date is the event's) or the name of another field.
+A date in a text needs its year; an item without one is counted as a parse error, never guessed.
+"Ongoing through ..." items are left out.
+
+`json_feed`: `url` may contain `{today}` and `{horizon}` (they become dates like `2027-01-31`; write
+a blank as `%20`, `>` as `%3E` and `'` as `%27`), `items` is the path to the list (`"features"` for ArcGIS, leave it out when the
+answer is the list), and `[calendar.source.fields]` names the fields. Paths are split at dots, so a
+key with a dot in its name cannot be named:
+
+```toml
+[[calendar.source]]
+id = "city-permits"
+name = "City events (open data)"
+type = "json_feed"
+url = "https://data.example.gov/resource/abcd-1234.json?$limit=1000&$where=start_date%3E%27{today}%27"
+[calendar.source.fields]
+id = "event_id"                     # leave it out when there is none: title and start are the key
+title = "event_name"
+start = ["event_date", "start_time"] # one field, or a day and a clock time
+end = ["event_date", "end_time"]
+venue = "location.name"             # a path with dots; "places.0.name" = the first of a list
+```
+
+The other fields are `all_day`, `address`, `description`, `category`, `url`, `status`, `cancelled`,
+`cost`, `organizer` and `registration_url`. Dates may be ISO text, seconds or milliseconds since
+1970, or readable text with a year. A start at midnight without an end, or with an end at midnight
+or 23:59, is an all-day entry. Do not map fields with a person's name, phone number or mail address.
+If the log says `duplicate_ids`, the id is not unique per day: write `id = ["event_id", "event_date"]`.
+
+**Tried addresses for the general types** (December 2026; each source needs its `id` and `name` too):
+
+| What | Source |
+|---|---|
+| A Meetup group | `type = "ics_feed"`, `feed_url = "https://www.meetup.com/<group>/events/ical/"` |
+| Eventbrite events of a city | `type = "jsonld_page"`, `page_url = "https://www.eventbrite.com/d/<state>--<city>/events/"` (the first page only) |
+| Bank holidays in the United Kingdom | `type = "json_feed"`, `url = "https://www.gov.uk/bank-holidays.json"`, `items = "england-and-wales.events"`, `fields = {title = "title", start = "date"}` |
+| Rocket launches | `type = "json_feed"`, `url = "https://ll.thespacedevs.com/2.3.0/launches/upcoming/?limit=20&mode=list"`, `items = "results"`, `fields = {id = "id", title = "name", start = "net"}` |
+| A college team | `type = "ics_feed"`, `feed_url = "https://<team site>/calendar.ashx/calendar.ics"` (sites by Sidearm Sports) |
 
 **Why not the iCal feeds?** CivicPlus and The Events Calendar also offer plain iCal exports, and
 those are fine to subscribe to directly if they give you what you need. towncal reads the richer
@@ -212,16 +292,22 @@ commented example with every setting.
 | `mirror_delete` | false | **Special case, deletes.** See "Mirror calendars" |
 | `adopt_feed_uids`, `adopt_any_file_name` | false | Taking over an older importer's items, see below |
 
-`[calendar.filters]`: `exclude_title`, `include_title` (wins over exclude) and `exclude_category`,
-lists of Python regexes. Each source may add its own `exclude_title` / `include_title` /
-`exclude_category`.
+`[calendar.filters]`: lists of Python regexes. Each source may have the same keys of its own.
+
+| Key | Meaning |
+|---|---|
+| `exclude_title`, `exclude_category` | An event that matches one of them is left out |
+| `only_title`, `only_category`, `only_venue` | Only events that match one of them are taken; `only_venue` looks at the place and the address (one branch of a library). With a list in the calendar and one in the source, an event must match both. An event without a category does not pass `only_category` |
+| `include_title` | An event that matches is taken whatever the title and category filters say (not `only_venue`) |
 
 ### `[[calendar.source]]`
 
 Common keys: `id` (`[a-z0-9-]`, unique in the calendar, part of each item's key; do not change it
 later), `name`, `type`, `priority` (higher wins in a merge), `organizer`, `enabled` (default
 true), `allow_empty` (default false), `max_events` (2000: a source that yields more counts as
-failed), `max_page_bytes` (2 MiB: a longer HTML page is not read).
+failed), `max_page_bytes` (2 MiB: a longer HTML page is not read), and the filter keys above.
+
+An event that lasts longer than 31 days (an exhibition, a season) is left out; the log says how many.
 
 | Type | Keys |
 |---|---|
@@ -230,6 +316,18 @@ failed), `max_page_bytes` (2 MiB: a longer HTML page is not read).
 | `tribe_events` | `base_url`, `times_are_local` (true), `max_pages` (5) |
 | `librarycalendar_json` | `feed_url`, `include_program_types` (empty = all), `venue`, `address` (used when an event names only the branch) |
 | `ics_feed` | `feed_url`, `site_url` (link for events without their own URL), `max_feed_bytes` (5 MiB), `use_description` (true), `keep_alarms` (false: copy up to three relative display alarms such as `TRIGGER:-PT15M`), `keep_uids` (false, see below), `robots_unavailable_ok` (false: a robots.txt that answers 5xx or not at all counts as no rules; some feed hosts serve only the feed paths; a robots.txt that exists is always obeyed) |
+| `legistar`, `civicclerk`, `escribe`, `iqm2` | `client` (the town's name in the site's address), `days_ahead` (the calendar's `horizon_days`: ask for fewer days), `use_description` (true), `max_feed_bytes` (5 MiB); `max_pages` (`legistar` 5 pages of 500 meetings, `civicclerk` 20 pages of 15) |
+| `communico`, `localist` | `base_url`, `days_ahead` (60), `use_description` (true), `max_feed_bytes` (5 MiB); `address` (`communico`: the library's address, the feed has none), `max_pages` (`localist`: 20 pages of 100) |
+| `bibliocommons` | `client`, `days_ahead` (30), `max_pages` (20 pages of 50), `use_description` (true), `max_feed_bytes` (5 MiB) |
+| `revize_calendar` | `base_url`, `webspace`, `cms_host` (`cms6.revize.com`), `website` (link for events without their own page), `use_description` (true), `max_feed_bytes` (5 MiB) |
+| `libcal` | `base_url`, `calendar_id` (all), `days_ahead` (60), `max_pages` (20 pages of 48) |
+| `assabet` | `client`, `days_ahead` (60) |
+| `recdesk` | `client`, `event_types` (`['P']`), `days_ahead` (60) |
+| `apptegy` | `organization` (a number), `website` (link of the entries), `days_ahead` (120), `times_are_local` (false: the offset the site sends counts; true takes the clock time in the calendar's zone), `max_pages` (20 pages of 20) |
+| `mlb_schedule`, `nhl_schedule` | `team`, `show_scores` (false: true adds the result to the title of a finished game; for games of the last days set the calendar's `past_days`), `days_ahead` (`mlb_schedule`), `max_feed_bytes` (5 MiB) |
+| `jsonld_page` | `page_url`, `page_max_age_hours` (3), `max_events_per_page` (200), `max_page_bytes`, `use_offers`, `use_description` (as for `jsonld_sitemap`) |
+| `rss_feed` | `feed_url`, `date_from`, `day_first` (false: 5/6/2027 is May 6), `times_are_local` (false: true ignores a wrong time zone in the feed), `site_url`, `use_description` (true), `max_feed_bytes` (5 MiB) |
+| `json_feed` | `url`, `items`, `[calendar.source.fields]`, `days_ahead`, `day_first`, `times_are_local`, `site_url`, `use_description`, `max_feed_bytes` (as above) |
 
 **Taking over a calendar that another importer filled.** If a collection already holds the
 feed's events, written by a simple importer as `<feed UID>.ics` with the feed's UIDs, set
@@ -255,7 +353,8 @@ that no source lists any more is **deleted** (conditional DELETE on its current 
 - in a run in which every source of the calendar was fetched and read fine: none failed, was
   skipped by its back-off, is disabled, came back empty, had parse errors or dropped suspiciously,
   and the run is not `--offline`. Otherwise the deletes wait for a good run (an info line
-  `mirror_delete_held` says why);
+  `mirror_delete_held` says why), also when a source stopped at `max_pages` or
+  `max_events_per_page`, because an event behind the limit is not gone;
 - for its own entries (with `X-EVENT-SYNC-KEYS`), never for items another client made;
 - for entries from today on, or within `past_days`; older history is frozen and never deleted;
 - within `max_changes_per_run`, counted together with the writes.

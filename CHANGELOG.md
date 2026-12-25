@@ -5,14 +5,74 @@ All notable changes to this project are written down here. The format follows
 [Semantic Versioning](https://semver.org/). The version is written in `towncal.py` (`VERSION`,
 `towncal --version`) and in `pyproject.toml`.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-25
+
+### Added
+
+- Source types for public meetings (council, committees, boards): `legistar`, `civicclerk`,
+  `escribe` and `iqm2`. They are meant for a calendar of their own (README "Supported sources").
+- Source types for libraries, universities and towns: `communico`, `bibliocommons`, `localist`,
+  `revize_calendar` and `recdesk` (town recreation programs).
+- Source types `libcal` (Springshare LibCal, public and university libraries) and `assabet` (Assabet
+  Interactive, public libraries in New England).
+- Source type `apptegy` for the events of schools and school districts. The offset the site sends
+  counts, so a school in another time zone than the calendar's is converted (`times_are_local`
+  takes the clock time instead).
+- Source types for one team's games: `mlb_schedule` and `nhl_schedule`.
+- General source types: `json_feed` (any JSON list, the config names the fields: open-data portals),
+  `rss_feed` (RSS and Atom feeds of events) and `jsonld_page` (one page with the schema.org data of
+  its events).
+  In `rss_feed` and `json_feed` a readable date keeps its AM or PM ("Jan 5, 2027 7:00 PM" is 19:00),
+  and seconds or milliseconds since 1970 (10 or 13 digits) may also be written as text.
+  A feed in an older character set (ISO-8859-1, windows-1252 and the like) or in UTF-16 is read as
+  what it is, also when the feed is UTF-8 and only its first line says otherwise.
+- `towncal discover URL` looks at a website, tries the source types that fit and prints the config
+  blocks to paste.
+- Repeating events: BYSETPOS in monthly and yearly rules ("the last weekday of the month").
+- Filters `only_title`, `only_category` and `only_venue`, for a calendar or a source: take only the
+  events that match, for example one branch of a library.
 
 ### Changed
+
+- The config is checked more closely before a run: every source type names the keys it needs, a
+  filter that is a plain text instead of a list is refused (it was read letter by letter), and a
+  bad regex is reported with its key.
 
 - README: the introduction also names sports schedules as a use (rec league and professional
   team `ics_feed` feeds).
 - The one-line description (`pyproject.toml`, `towncal --help`) names sports schedules too:
   "Local events and sports schedules in your own CalDAV calendar".
+
+### Fixed
+
+- `FREQ=DAILY` with `BYDAY` repeats only on those weekdays (it repeated every day), and a monthly
+  rule with `BYDAY` and `BYMONTHDAY` ("Friday the 13th") only on days that are both.
+- `mirror_delete` deletes nothing in a run in which a source stopped at `max_pages` or
+  `max_events_per_page`: an event behind the limit is not gone.
+- `rss_feed`: items that share one link or id are no longer dropped as duplicates; title and start
+  tell them apart.
+- A repeating event whose `UNTIL` carries a time ends at that moment. The last day was read from the
+  digits alone, so a series that ends "until 04:59 UTC" got one entry too many in American zones.
+- `python3 towncal.py ...` (running the file itself, as the README shows) crashed with a
+  `NameError` in every command that reads the config; the installed `towncal` command was not
+  affected. A test now runs the file as a script.
+- robots.txt is read as RFC 9309 says. Python's own parser takes the first rule that matches in
+  file order, does not know the wildcards `*` and `$`, and loses the first group after a
+  byte-order mark, so towncal fetched some addresses that sites forbid (for example
+  `Disallow: /*?format=json`) and skipped some that they allow. A source that worked only
+  because of this now reports "robots.txt disallows ...".
+- A `Crawl-delay` longer than the rest of the run ends that source with "run deadline reached"
+  instead of sleeping past `run_deadline_minutes`.
+- A page or description with very many `<` or `<script` without an end no longer stalls the run
+  (the time grew with the square of the length: over 10 seconds for 120 kB).
+- HTML tags that a source sends escaped (`&lt;script&gt;`) no longer end up as tags in titles,
+  places and descriptions.
+- A sitemap or feed that declares XML entities of its own is refused, wherever the declaration
+  stands.
+- JSON nested deeper than the parser goes is reported as an answer that is not JSON, not as a bug.
+- `localist`: one day of an event that cannot be read no longer drops the event's other days.
+- `discover` no longer ends with a traceback on a broken feed or on JSON keys with control
+  characters.
 
 ## [0.3.0] - 2026-12-20
 

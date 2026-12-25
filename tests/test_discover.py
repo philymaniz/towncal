@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 philymaniz
+"""Tests for "towncal discover": made-up sites served by a fake transport.
+
+Run:  python3 -m unittest discover -s tests
+"""
+import contextlib
+import datetime as dt
+import io
+import json
+import time
+import tomllib
+import unittest
+import urllib.parse
+from unittest import mock
+
+from test_towncal import es
+
+SOON = dt.date.today() + dt.timedelta(days=20)
+STAMP = "%sT19:00:00" % SOON
+FEED = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:%s\r\nSUMMARY:Game night\r\nEND:VEVENT\r\n" \
+       "END:VCALENDAR\r\n" % SOON.strftime("%Y%m%dT190000")
+
+
+def discover(url, pages, *options):
+    """Run the command on fake pages {address: body}; returns (exit code, sources, output, addresses asked)."""
+    calls = []
+
+    def transport(address, headers, timeout, data=None):
+        """Serve the pages; everything else is a 404."""
+        calls.append(address)
+        for part, body in pages.items():
+            if address == part or part.endswith("*") and address.startswith(part[:-1]):
+                return 200, {}, (body if isinstance(body, str) else json.dumps(body)).encode()
+        return 404, {}, b""
+
+    out = io.StringIO()
+    with mock.patch.object(es.time, "sleep"), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()) as err:
+        rc = es.main(["discover", url, *options], transport=transport)
+    text = out.getvalue()
+    discover.stderr = err.getvalue()
+    sources = tomllib.loads("[[calendar]]\n" + text)["calendar"][0].get("source", [])
+    return rc, sources, text, [c for c in calls if not c.endswith("/robots.txt")]
+
+
+class TestDiscover(unittest.TestCase):
+    def test_meeting_portal_linked_from_the_town_page(self):
+        meeting = {"EventId": 1, "EventBodyName": "Council", "EventDate": "%sT00:00:00" % SOON, "EventTime": "7:00 PM",
+                   "EventLocation": "Hall"}
+        rc, src, text, _c = discover("town.example", {
+            "https://town.example": '<a href="https://springfield.legistar.com/Calendar.aspx">Meetings</a>',
+            "https://webapi.legistar.com/*": [meeting]})
+        self.assertEqual((rc, len(src)), (0, 1), text)
+        self.assertEqual((src[0]["type"], src[0]["client"], src[0]["id"]), ("legistar", "springfield", "springfield-legistar"))
+        self.assertIn("1 entries", text)
+        self.assertIn("Council", text)
+        self.assertIn("calendar of their own", text)
+
+    def test_home_page_leads_to_the_events_page(self):
+        rc, src, text, calls = discover("https://club.example/", {
+            "https://club.example/": '<a href="/news">News</a><a href="/style-events.css">x</a><a href="/whats-on">Events</a>',
+            "https://club.example/whats-on": '<a href="webcal://club.example/all.ics">Subscribe</a>',
+            "https://club.example/all.ics": FEED})
+        self.assertEqual((rc, [s["feed_url"] for s in src]), (0, ["https://club.example/all.ics"]), text)
+        self.assertNotIn("https://club.example/news", calls)
+
+    def test_platforms_by_page_text(self):
+        for page, typ, keys in (
+                ('<script>RZ.webspace = "townx"</script><script src="//cms4.revize.com/x.js"></script>', "revize_calendar",
+                 {"webspace": "townx", "cms_host": "cms4.revize.com", "base_url": "https://s.example"}),
+                ('<link href="/wp-content/plugins/the-events-calendar/x.css">', "tribe_events", {"base_url": "https://s.example"}),
+                ('<script>{"x":"https:\\u002F\\u002Fthrillshare-cmsv2.services.thrillshare.com\\u002Fapi\\u002Fv4\\u002Fo\\u002F77\\u002Fcms"}'
+                 '</script>', "apptegy", {"organization": 77, "website": "https://s.example/events"}),
+                ('<a href="https://www.meetup.com/Exampleton-Hikers/?eventOrigin=x">m</a>', "ics_feed",
+                 {"feed_url": "https://www.meetup.com/Exampleton-Hikers/events/ical/"}),
+                ('<div class="localist-widget">', "localist", {"base_url": "https://s.example"}),
+                ('<a href="https://north.bibliocommons.com/events">e</a><a href="https://gateway.bibliocommons.com/x">x</a>',
+                 "bibliocommons", {"client": "north"}),
+                ('<script>$Trumba.addSpud({ webName: "town-events", spudType : "main" });</script>', "ics_feed",
+                 {"feed_url": "https://www.trumba.com/calendars/town-events.ics"}),
+                ('<a href="https://lib.libcal.com/calendar?cid=77">c</a>', "libcal",
+                 {"base_url": "https://lib.libcal.com"})):
+            found = es.find_sources("https://s.example/events", page, lambda u: None, dt.date.today())
+            self.assertEqual(found, [(typ, keys)], page)
+
+    def test_civicplus_calendars_get_their_names(self):
+        page = '<select><option value=""> - </option><option value="?CID=14">Main &amp; more (2)</option></select>'
+        found = es.find_sources("https://town.example/", '<a href="/Calendar.aspx">Calendar</a>',
+                                {"https://town.example/Calendar.aspx": page}.get, dt.date.today())
+        self.assertEqual(found, [("civicplus_calendar", {"base_url": "https://town.example", "categories": {"14": "Main & more"}})])
+
+    def test_json_answer(self):
+        row = {"attributes": {"OBJECTID": 5, "EVENT_NAME": "Fair", "START_DATE": STAMP, "PHONE": "555-0100"}}
+        rc, src, text, _c = discover("https://gis.example/q?f=json", {"https://gis.example/q?f=json": {"features": [row]}})
+        self.assertEqual((rc, src[0]["items"], src[0]["fields"]), (0, "features", {
+            "id": "attributes.OBJECTID", "title": "attributes.EVENT_NAME", "start": "attributes.START_DATE"}), text)
+        self.assertNotIn("PHONE", text)
+
+    def test_rss(self):
+        item = "<item><title>%s</title><guid>%d</guid><pubDate>%s</pubDate></item>"
+        day = SOON.strftime("%a, %d %b %Y 19:00:00 GMT")
+        for title, date, want in (("Fair", day, "published"), ("%s: Fair" % SOON.strftime("%b %d, %Y"), "Mon, 01 Jan 2024 10:00:00 GMT", "title")):
+            rc, src, text, _c = discover("https://s.example/events.rss", {"https://s.example/events.rss":
+                                         "<?xml version='1.0'?><rss><channel>%s</channel></rss>" % (item % (title, 1, date))})
+            self.assertEqual((rc, src and src[0]["date_from"]), (0, want), text)
+        rc, src, text, _c = discover("https://s.example/events.rss", {"https://s.example/events.rss":
+                                     "<rss><channel>%s</channel></rss>" % (item % ("Council votes", 1, "Mon, 01 Jan 2024 10:00:00 GMT"))})
+        self.assertEqual((rc, src), (1, []), text)
+
+    def test_a_guess_that_does_not_work_is_said(self):
+        rc, src, text, _c = discover("https://s.example/", {"https://s.example/": '<p class="localist">'})
+        self.assertEqual((rc, src), (1, []))
+        self.assertIn("# localist looked possible, but: status 404", text)
+        self.assertIn("nothing found", text)
+
+    def test_every_block_has_its_own_id_and_a_name(self):
+        rc, src, text, _c = discover("https://s.example/", {
+            "https://s.example/": "".join('<a href="/%s.ics">i</a>' % x for x in "abc"),
+            "https://s.example/a.ics": FEED, "https://s.example/b.ics": FEED, "https://s.example/c.ics": FEED})
+        self.assertEqual((rc, [s["id"] for s in src]), (0, ["s-example-ics", "s-example-ics-2", "s-example-ics-3"]), text)
+        school = tomllib.loads("[[calendar]]\n" + es.toml_source("apptegy", {
+            "organization": 7, "website": "https://www.school.example/events"}))["calendar"][0]["source"][0]
+        self.assertEqual((school["id"], school["name"]), ("school-example-apptegy", "www.school.example"))
+
+    def test_two_ways_to_the_same_events(self):
+        ld = [{"@type": "Event", "name": n, "startDate": STAMP, "url": "/" + n} for n in ("a", "b")]
+        rc, src, text, _c = discover("https://s.example/", {
+            "https://s.example/": '<a href="/x.ics">i</a><script type="application/ld+json">%s</script>' % json.dumps(ld),
+            "https://s.example/x.ics": FEED})
+        self.assertEqual((rc, [s["type"] for s in src]), (0, ["ics_feed", "jsonld_page"]), text)
+        self.assertIn("2 sources found", text)
+
+    def test_text_from_the_site_cannot_leave_its_place(self):
+        feed = FEED.replace("Game night", "Bad \x1b[31m\x9b title")
+        page = '<option value="?CID=3">A"\n[global]\n\x1b]0;x\x07</option>'
+        _rc, _src, text, _c = discover("https://s.example/x.ics", {"https://s.example/x.ics": feed})
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\x9b", text)
+        block = es.toml_source("civicplus_calendar", es.find_sources(
+            "https://t.example/Calendar.aspx", page, lambda u: None, dt.date.today())[0][1])
+        self.assertEqual(list(tomllib.loads("[[calendar]]\n" + block)), ["calendar"])
+        self.assertNotIn("\x1b", block)
+
+    def test_few_requests_and_robots(self):
+        links = "".join('<a href="/events/%d">Event %d</a>' % (i, i) for i in range(50))
+        rc, _s, _t, calls = discover("https://s.example/", {"https://s.example/*": links})
+        self.assertEqual((rc, len(calls)), (1, es.DISCOVER_PAGES))
+        rc, _s, text, calls = discover("https://s.example/", {"https://s.example/robots.txt": "User-agent: *\nDisallow: /",
+                                                               "https://s.example/": links})
+        self.assertEqual((rc, calls), (1, []))
+        self.assertIn("robots.txt disallows", text)
+        self.assertIn("could not be read", text)
+
+    def test_short_read_and_empty_calendar_are_said(self):
+        row = {"definition": {"title": "Story time", "start": STAMP, "end": STAMP}, "id": "a"}
+        page = {"events": {"items": ["a"], "pagination": {"pages": 9}}, "entities": {"events": {"a": row}}}
+        _rc, _s, text, calls = discover("https://north.bibliocommons.com/events", {"https://gateway.bibliocommons.com/*": page})
+        self.assertIn("at least 3 entries", text)
+        self.assertEqual(len(calls), 3)
+        rc, _s, text, _c = discover("https://town.legistar.com/", {"https://webapi.legistar.com/*": []})
+        self.assertEqual(rc, 0)
+        self.assertIn("nothing coming up", text)
+
+    def test_platform_in_the_address_needs_no_page(self):
+        meeting = {"EventId": 1, "EventBodyName": "Council", "EventDate": "%sT00:00:00" % SOON, "EventTime": "7:00 PM"}
+        rc, src, text, calls = discover("https://springfield.legistar.com/Calendar.aspx", {"https://webapi.legistar.com/*": [meeting]})
+        self.assertEqual((rc, len(src), len(calls)), (0, 1, 1), text)
+
+    def test_a_long_pause_is_said(self):
+        discover("https://s.example/", {"https://s.example/robots.txt": "User-agent: *\nCrawl-delay: 60\n",
+                                        "https://s.example/": "x"})
+        self.assertRegex(discover.stderr, "waiting (59|60) seconds")
+
+    def test_bad_arguments(self):
+        for args in (["ftp://s.example/"], ["https://"], ["https://s.example/", "--timezone", "Mars/Base"]):
+            with self.assertRaises(SystemExit, msg=args):
+                es.main(["discover", *args], transport=lambda *a: (404, {}, b""))
+
+    def test_odd_pages_are_quick(self):
+        for page in ("<a " + "href='" * 200000, "<a" * 500000, "trumba.addspud({" * 50000, "<option value=" * 100000):
+            t0 = time.monotonic()
+            es.find_sources("https://s.example/Calendar.aspx", page, lambda u: None, dt.date.today())
+            self.assertLess(time.monotonic() - t0, 5, page[:20])
+
+
+if __name__ == "__main__":
+    unittest.main()

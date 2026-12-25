@@ -142,3 +142,87 @@ detail_max_age_hours = 72
 # feed_url = "https://feeds.example.com/exampleton-hawks/schedule.ics"
 # site_url = "https://hawks.example.com/schedule"
 # keep_alarms = false
+
+# --- a library on Communico, one branch of it --------------------------------------------------
+# [[calendar.source]]
+# id = "library-north"
+# name = "Exampleton Library, North Branch"
+# type = "communico"
+# base_url = "https://exampleton.libnet.info"
+# only_venue = ['(?i)^north branch']
+# # BiblioCommons: type = "bibliocommons", client = "exampleton"
+
+# --- a university or city guide on Localist ----------------------------------------------------
+# [[calendar.source]]
+# id = "university"
+# name = "Exampleton University"
+# type = "localist"
+# base_url = "https://calendar.example.edu"
+# only_category = ['(?i)concert', '(?i)exhibit']
+
+# --- a town website made with Revize -----------------------------------------------------------
+# [[calendar.source]]
+# id = "town-revize"
+# name = "Town of Exampleton"
+# type = "revize_calendar"
+# base_url = "https://www.exampleton.example.gov"
+# webspace = "exampletontown"     # RZ.webspace in the page source
+#
+# [[calendar.source]]
+# id = "library-libcal"
+# name = "Exampleton Library"
+# type = "libcal"
+# base_url = "https://exampleton.libcal.com"
+#
+# [[calendar.source]]
+# id = "library-assabet"
+# name = "Exampleton Free Library"
+# type = "assabet"
+# client = "exampletonlibrary"      # https://exampletonlibrary.assabetinteractive.com
+#
+# [[calendar.source]]
+# id = "town-recreation"
+# name = "Exampleton Recreation"
+# type = "recdesk"
+# client = "exampleton"             # https://exampleton.recdesk.com
+#
+# [[calendar.source]]
+# id = "school"
+# name = "Exampleton Schools"
+# type = "apptegy"
+# organization = 12345              # towncal discover finds it
+# website = "https://www.exampletonschools.example.org/events"
+
+# --- one team's games from the league itself ---------------------------------------------------
+# [[calendar.source]]
+# id = "bruins"
+# name = "Boston Bruins"
+# type = "nhl_schedule"
+# team = "BOS"                # baseball: type = "mlb_schedule", team = 111 (the team's number)
+# show_scores = false
+
+# --- general types: an RSS feed, a page with schema.org data, open data (README) ---------------
+# [[calendar.source]]
+# id = "museum"
+# name = "Exampleton Museum"
+# type = "rss_feed"
+# feed_url = "https://museum.example.org/events.rss"
+# date_from = "description"       # only when the feed has no field for the day of the event
+# [[calendar.source]]
+# id = "theater"
+# name = "Exampleton Theater"
+# type = "jsonld_page"
+# page_url = "https://theater.example.org/shows"
+
+# --- public meetings: best in a calendar of their own, without the filters above -------------
+# [[calendar]]
+# name = "exampleton-meetings"
+# collection = "/towncal/exampleton-meetings/"
+# display_name = "Exampleton Public Meetings"
+# timezone = "America/Chicago"
+# [[calendar.source]]
+# id = "council"
+# name = "Town of Exampleton (meetings)"
+# type = "legistar"           # or "civicclerk", "escribe", "iqm2"
+# client = "exampleton"       # the town's name in the site's address
+# only_title = ['(?i)council', '(?i)school board']    # leave it out to take every board

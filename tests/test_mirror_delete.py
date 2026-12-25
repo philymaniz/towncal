@@ -6,6 +6,7 @@ Run:  python -m unittest discover -s tests
 """
 import contextlib
 import io
+import json
 import unittest
 
 from test_towncal import COLL, Env, es
@@ -44,6 +45,24 @@ def run(e, **kw):
 
 def deletes(e):
     return [p for m, p in e.dav.log if m == "DELETE"]
+
+
+class TestPartialRead(unittest.TestCase):
+    def test_a_read_at_the_event_limit_deletes_nothing(self):
+        url = "https://x.example/events"
+
+        def page(*names):
+            return "<html>%s</html>" % "".join('<script type="application/ld+json">%s</script>' % json.dumps(
+                {"@type": "Event", "name": n, "startDate": "2026-12-%02dT19:00:00" % (20 + "abcd".index(n)),
+                 "url": url + "/" + n}) for n in names)
+
+        e = Env({url: page("a", "b", "c")}, mirror_delete=True, source=[
+            {"id": "s", "name": "S", "type": "jsonld_page", "page_url": url, "max_events_per_page": 3}])
+        self.assertEqual(run(e)[1]["added"], 3)
+        e.web.pages[url] = page("d", "a", "b", "c")          # "c" is now behind the limit
+        c = run(e)[1]
+        self.assertEqual((c["deleted"], len(e.dav.items), deletes(e)), (0, 4, []))
+        self.assertIn("page or event limit", repr(e.lines))
 
 
 class TestMirrorDelete(unittest.TestCase):

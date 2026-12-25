@@ -113,6 +113,23 @@ class TestRrule(unittest.TestCase):
         self.assertEqual(self.days("FREQ=MONTHLY;BYMONTHDAY=-1;COUNT=2", dt.date(2027, 1, 31)),
                          [dt.date(2027, 1, 31), dt.date(2027, 2, 28)])
 
+    def test_byday_narrows_daily_and_bymonthday(self):
+        self.assertEqual(self.days("FREQ=DAILY;BYDAY=MO,WE,FR;COUNT=4", dt.date(2027, 1, 4)),
+                         [dt.date(2027, 1, 4), dt.date(2027, 1, 6), dt.date(2027, 1, 8), dt.date(2027, 1, 11)])
+        self.assertEqual(self.days("FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13;COUNT=2", dt.date(2026, 11, 13)),
+                         [dt.date(2026, 11, 13), dt.date(2027, 8, 13)])
+        self.assertEqual(self.days("FREQ=DAILY;INTERVAL=7;BYDAY=TU", dt.date(2027, 1, 4), hi=dt.date(2027, 3, 1)), [])
+        with self.assertRaises(ValueError):
+            self.days("FREQ=DAILY;BYDAY=2TU", dt.date(2027, 1, 4))
+
+    def test_bysetpos(self):
+        self.assertEqual(self.days("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=3", dt.date(2026, 12, 31)),
+                         [dt.date(2026, 12, 31), dt.date(2027, 1, 29), dt.date(2027, 2, 26)])
+        self.assertEqual(self.days("FREQ=MONTHLY;BYDAY=TU;BYSETPOS=1,3;COUNT=4", dt.date(2026, 12, 1)),
+                         [dt.date(2026, 12, 1), dt.date(2026, 12, 15), dt.date(2027, 1, 5), dt.date(2027, 1, 19)])
+        self.assertEqual(self.days("FREQ=MONTHLY;BYDAY=TH;BYSETPOS=5;COUNT=2", dt.date(2026, 12, 31)),
+                         [dt.date(2026, 12, 31), dt.date(2027, 4, 29)])       # months without a fifth Thursday
+
     def test_yearly_until_interval(self):
         self.assertEqual(self.days("FREQ=YEARLY;UNTIL=20280101T000000Z", dt.date(2026, 7, 4)),
                          [dt.date(2026, 7, 4), dt.date(2027, 7, 4)])
@@ -124,7 +141,7 @@ class TestRrule(unittest.TestCase):
         self.assertEqual(d, [dt.date(2026, 12, 1), dt.date(2026, 12, 2), dt.date(2026, 12, 3)])
 
     def test_unsupported_parts_refused(self):
-        for rule in ("FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=-1", "FREQ=HOURLY", "FREQ=DAILY;BYHOUR=9",
+        for rule in ("FREQ=WEEKLY;BYDAY=MO,TU;BYSETPOS=-1", "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=0", "FREQ=HOURLY", "FREQ=DAILY;BYHOUR=9",
                      "FREQ=WEEKLY;BYDAY=1MO"):
             with self.assertRaises(ValueError, msg=rule):
                 self.days(rule, dt.date(2026, 12, 1))
@@ -189,8 +206,18 @@ class TestFeedSync(unittest.TestCase):
         keys = re.findall(r"X-EVENT-SYNC-KEYS:(\S+)", unfold("".join(t for _e, t in e.dav.items.values())))
         self.assertEqual(sorted(keys), ["team:s1/20261208", "team:s1/20261222", "team:s1/20261229"])
 
+    def test_until_with_a_time_counts_to_the_minute(self):
+        # both UNTILs are "the 17th" by their digits, but still the 16th in New York or before the start
+        e = env(feed(vevent("u", "Utc", "20261209T190000", None, ["RRULE:FREQ=DAILY;UNTIL=20261217T045959Z"]),
+                     vevent("l", "Local", "20261215T190000", None, ["RRULE:FREQ=DAILY;UNTIL=20261217T000000"])))
+        rc, c = e.run()
+        self.assertEqual(rc, 0, e.lines)
+        days = [(s, d[:8]) for d, s in e.dav.summaries()]
+        self.assertEqual((max(d for s, d in days if s == "Utc"), max(d for s, d in days if s == "Local")),
+                         ("20261216", "20261216"))
+
     def test_unsupported_rule_is_a_parse_error(self):
-        body = feed(vevent("x", "Odd", "20261210T190000", None, ["RRULE:FREQ=MONTHLY;BYSETPOS=1;BYDAY=MO"]),
+        body = feed(vevent("x", "Odd", "20261210T190000", None, ["RRULE:FREQ=DAILY;BYHOUR=9"]),
                     vevent("y", "Fine", "20261211T190000"), vevent("z", "Fine 2", "20261212T190000"))
         e = env(body)
         rc, c = e.run()

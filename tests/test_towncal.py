@@ -17,9 +17,11 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import types
+import time
 import unittest
 import unittest.mock
 import urllib.parse
@@ -153,7 +155,7 @@ class Web:
             raise v
         if isinstance(v, int):
             return v, {}, b""
-        return 200, {"etag": '"%d"' % hash(v)}, v.encode()
+        return 200, {"etag": '"%d"' % hash(v)}, v if isinstance(v, bytes) else v.encode()
 
 
 def urllib_parse(u):
@@ -744,6 +746,22 @@ class TestFetcher(unittest.TestCase):
         self.assertEqual(len([u for u, _ in web.calls if u.endswith("/p")]), 3)
 
 
+class TestHtmlToTextTime(unittest.TestCase):
+    def test_openers_without_an_end_do_not_stall_the_run(self):
+        """120 kB of '<' or '<script ' took over 10 s (quadratic); it must take a moment."""
+        for unit in ("<", "<script ", "<style><script ", "<li ", "< br "):
+            with self.subTest(unit=unit):
+                text = "Before " + unit * (120000 // len(unit))
+                t0 = time.process_time()
+                self.assertTrue(es.html_to_text(text).startswith("Before"))
+                self.assertLess(time.process_time() - t0, 3)
+
+    def test_text_after_the_last_tag_is_kept(self):
+        self.assertEqual(es.html_to_text("<p>Doors <b>open</b></p>under 5 < 10 dollars"),
+                         "Doors open\nunder 5 < 10 dollars")
+        self.assertEqual(es.html_to_text("a<script>x</script>b<STYLE>y</STYLE>c<script>d"), "a b cd")
+
+
 class TestMain(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(dir=BASE.name)
@@ -850,6 +868,15 @@ class TestMain(unittest.TestCase):
             self.main(["run", "--dry-run"], transport=web, dav_transport=dav)
         uas = {h.get("User-Agent") for _u, h in web.calls}
         self.assertEqual(uas, {es.DEFAULT_USER_AGENT})
+
+    def test_runs_as_a_plain_script(self):
+        # up to 0.3.0 a function was defined after the cli() call: it was missing when the file itself
+        # was run ("python3 towncal.py ..."), and every command crashed
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": self.tmp}
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "towncal.py"), "--config", self.conf, "status"],
+                           capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("calendar exampleton-events", r.stdout)
 
     def test_help_and_version(self):
         out = io.StringIO()
