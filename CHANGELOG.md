@@ -5,6 +5,27 @@ All notable changes to this project are written down here. The format follows
 [Semantic Versioning](https://semver.org/). The version is written in `towncal.py` (`VERSION`,
 `towncal --version`) and in `pyproject.toml`.
 
+## [0.5.0] - 2026-12-25
+
+### Added
+
+- Source type `nps_events`: the programs, tours and walks of the US national parks, read with the
+  user's own free API key. The key comes from a private file (`api_key_file`) or an environment
+  variable (`api_key_env`); a key in the config itself is refused, and a key written by mistake as
+  the name of the file or variable is not shown in the error.
+- `robots_disallow_ok` for `ics_feed`, off by default: reads the calendar address you wrote although
+  robots.txt refuses it, for example a public Google calendar. The pause between requests stays, and
+  every run logs that the setting is used.
+- `towncal discover` finds the calendar feed of Municode Meetings (public meetings) and of WordPress
+  sites with the Events Manager plugin; both are read with `ics_feed`, the README says how.
+
+### Changed
+
+- `librarycalendar_json`: the README and `towncal discover` say that LibraryCalendar's robots.txt
+  refuses programs by default. Since 0.4.0 towncal reads robots.txt as RFC 9309 says and so obeys it.
+- The secret address of a private Google calendar (`.../private-<letters>/basic.ics`) no longer
+  appears in log lines, in the saved state's error text or as the link of an entry.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added

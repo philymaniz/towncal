@@ -6,7 +6,9 @@ Run:  python3 -m unittest discover -s tests
 """
 import datetime as dt
 import re
+import tempfile
 import unittest
+from zoneinfo import ZoneInfo
 
 from test_towncal import COLL, TZ, Env, Web, es
 
@@ -57,6 +59,34 @@ def old_item(uid, summary, start, end):
     """An item as the old importer wrote it: the feed's VEVENT verbatim, file <uid>.ics."""
     return ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//old-importer//EN\r\n" +
             game(uid, summary, start, end) + "\r\nEND:VCALENDAR\r\n")
+
+
+class TestShapes(unittest.TestCase):
+    """Feeds as two platforms write them (made-up events)."""
+
+    def occs(self, tz, *events):
+        """The entries of a feed for the 40 days from 1 December 2026."""
+        with tempfile.TemporaryDirectory() as cache:
+            fetcher = es.Fetcher(cache, "test/1", sleep=lambda s: None, transport=lambda u, h, t, data=None:
+                                 (404, {}, b"") if u.endswith("/robots.txt") else (200, {}, feed(*events).encode()))
+            ctx = es.Ctx(fetcher, ZoneInfo(tz), dt.date(2026, 12, 1), dt.date(2027, 1, 10),
+                         lambda title, category="": True, log=lambda level, msg: None)
+            return [(o.title, o.day, o.start, o.end) for o in es.fetch_ics_feed(source()[0], ctx)]
+
+    def test_municode_meetings_end_is_the_start(self):
+        got = self.occs("America/New_York", "BEGIN:VEVENT\r\nUID:calendar.1.field_calendar_date.0@exampleton-ex.municodemeetings\r\n .com\r\n"
+                        "DTSTART;TZID=America/Chicago:20261208T180000\r\nDTEND;TZID=America/Chicago:20261208T180000\r\n"
+                        "SUMMARY:City Council\r\nURL;TYPE=URI:https://exampleton-ex.municodemeetings.com/bc/pa\r\n ge/1\r\nEND:VEVENT")
+        self.assertEqual([(t, d) for t, d, _s, _e in got], [("City Council", dt.date(2026, 12, 8))])
+        start = got[0][2]
+        self.assertEqual(start.astimezone(ZoneInfo("America/Chicago")).hour, 18)
+
+    def test_events_manager_days_without_hours(self):
+        # days entered without hours: midnight of the first to midnight of the last day, which belongs to the event
+        got = self.occs("Europe/Copenhagen", "BEGIN:VEVENT\r\nUID:7@club.example\r\nDTSTART;TZID=Europe/Copenhagen:20261205T000000\r\n"
+                        "DTEND;TZID=Europe/Copenhagen:20261207T000000\r\nSUMMARY:Quilt show\r\nEND:VEVENT")
+        self.assertEqual([(d, s, e) for _t, d, s, e in got],
+                         [(dt.date(2026, 12, d), None, None) for d in (5, 6, 7)])
 
 
 class TestParse(unittest.TestCase):

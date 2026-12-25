@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "towncal"
-version = "0.4.0"
+version = "0.5.0"
 description = "Local events and sports schedules in your own CalDAV calendar: town, library, community, rec league, pro"
 readme = "README.md"
 requires-python = ">=3.11"

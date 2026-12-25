@@ -43,7 +43,8 @@ Safety rules built in:
 - a source that suddenly returns nothing, or fails, changes nothing in the calendar;
 - more planned writes than max_changes_per_run (or max_initial_import on an empty calendar) -> no
   writes at all and a warning (override: --force);
-- the CalDAV password is read from a 0600 file or an environment variable and never logged.
+- the CalDAV password and API keys are read from a 0600 file or an environment variable and never
+  logged.
 Standard library only (Python 3.11+: tomllib, zoneinfo). POSIX only (fcntl lock).
 """
 import argparse
@@ -76,7 +77,7 @@ import xml.etree.ElementTree as ET
 import xml.parsers.expat
 from zoneinfo import ZoneInfo
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 PROJECT_URL = "https://github.com/philymaniz/towncal"  # goes into the User-Agent
 DEFAULT_USER_AGENT = "towncal/%s" % VERSION + (" (+%s)" % PROJECT_URL if PROJECT_URL else "")
 # Kept from the tool towncal grew out of, so that calendars written by it stay recognised:
@@ -678,20 +679,22 @@ class Fetcher:
                              "in [global] permits it" % (host, ", ".join(bad[:3])))
 
     def get(self, url, max_age=0, stale_before=None, max_bytes=None, robots_unavailable_ok=False,
-            data=None, api_key=""):
+            data=None, api_key="", robots_disallow_ok=False):
         """Body of URL as text. max_age: seconds a cached copy is used without asking the server;
         stale_before: epoch seconds, a cached copy fetched before it is not fresh (sitemap lastmod);
         max_bytes: FetchError for a longer body (HTML pages); robots_unavailable_ok: a robots.txt
         that cannot be read (5xx, no answer) counts as no rules (calendar subscription feeds on
         hosts that answer only the feed paths); a robots.txt that is there is still obeyed;
         data: a JSON text to POST (some calendars answer only a POST; cached by URL and data);
-        api_key: sent as X-Api-Key header, never logged and never part of the cache."""
+        api_key: sent as X-Api-Key header, never logged and never part of the cache;
+        robots_disallow_ok: a Disallow for this one address is not applied (the user wrote the address
+        and asked for it); robots.txt is read all the same and its Crawl-delay kept."""
         if self.deadline and self.clock() > self.deadline:
             raise FetchError("run deadline reached (run_deadline_minutes): %s not fetched" % url[:200])
         self.check_url(url, resolve=not self.offline)
         host = urllib.parse.urlsplit(url).netloc.lower()
         rp = self._robots(url, robots_unavailable_ok)
-        if not rp.allowed(url):
+        if not robots_disallow_ok and not rp.allowed(url):
             raise FetchError("robots.txt disallows %s" % url)
         delay = max(self.min_delay, rp.delay)
         body = self._get(url, max_age, host, delay, stale_before=stale_before, data=data, api_key=api_key)
@@ -1695,13 +1698,25 @@ def rrule_until(rule, tz):
     return dt.datetime.strptime(m.group(1).upper(), "%Y%m%dT%H%M%S").replace(tzinfo=dt.timezone.utc if m.group(2) else tz)
 
 
+# Google's "secret address" of a calendar; an error may show an address cut off inside it
+_PRIVATE_ADDRESS = re.compile(r"(/private-)[0-9a-f]+(?![\w-])")
+
+
+def hide_private(text):
+    """A text without the secret part of a private calendar address (.../private-0123abcd/basic.ics)."""
+    return _PRIVATE_ADDRESS.sub(r"\1...", text)
+
+
 def fetch_ics_feed(src, ctx):
     """Adapter for a plain iCalendar feed (an .ics URL) -> Occ list. VEVENTs are
     keyed by UID (a recurring series' occurrences by UID plus original day); RRULEs are expanded
     inside today..horizon (rrule_dates), EXDATE and RDATE honoured, RECURRENCE-ID overrides replace
     their occurrence. STATUS:CANCELLED -> cancelled."""
     body = ctx.fetcher.get(src["feed_url"], max_bytes=int(src.get("max_feed_bytes", ICS_MAX_BYTES)),
-                           robots_unavailable_ok=bool(src.get("robots_unavailable_ok", False)))
+                           robots_unavailable_ok=bool(src.get("robots_unavailable_ok", False)),
+                           robots_disallow_ok=src.get("robots_disallow_ok", False) is True)
+    if src.get("robots_disallow_ok") and ctx.log:
+        ctx.log("info", "robots_disallow_ok source=%s (its feed_url is read whatever robots.txt says)" % src["id"])
     events = ics_components(body)
     masters, overrides = {}, {}
     for ev in events:
@@ -1736,6 +1751,11 @@ def fetch_ics_feed(src, ctx):
             except (KeyError, ValueError, TypeError, IndexError, OverflowError):
                 ctx.parse_errors += 1
     return out
+
+
+def _feed_link(src):
+    """The feed's address as the link of an entry; '' for a private one, whoever has it can read it all."""
+    return "" if _PRIVATE_ADDRESS.search(src["feed_url"]) else src["feed_url"]
 
 
 def _ics_key(src, uid):
@@ -1839,7 +1859,7 @@ def _ics_occ(src, ctx, uid, ev, start, all_day, length, key, single):
                 alarms.append(tv)
         alarms = alarms[:3]
     fields = dict(venue=_ics_text(ev, "LOCATION")[:300], description=desc, website=url,
-                  organizer=src.get("organizer", ""), source_url=url or src.get("site_url") or src.get("feed_url", ""),
+                  organizer=src.get("organizer", ""), source_url=url or src.get("site_url") or _feed_link(src),
                   category=cats, status=status)
     feed_uid = uid if (single and src.get("keep_uids") and SAFE_FEED_UID.fullmatch(uid)) else ""
     if all_day:
@@ -2232,6 +2252,84 @@ def _localist_event(src, ctx, ev):
             ctx.parse_errors += 1
             if ctx.log:
                 ctx.log("info", "parse_error source=%s error=[%s]" % (src["id"], log_safe(str(e)[:200])))
+    return out
+
+
+def fetch_nps_events(src, ctx):
+    """Adapter for the events of the US National Park Service, paged, with the user's own free API key
+    -> Occ list."""
+    size, pages, last = 50, int(src.get("max_pages", 20)), last_day(src, ctx, 30)      # 50: more is not sent
+    key, out, seen, got = read_api_key(src), [], set(), 0
+    for page in range(1, pages + 1):
+        data = fetch_json(src, ctx, "https://developer.nps.gov/api/v1/events?parkCode=%s&dateStart=%s&dateEnd=%s"
+                          "&pageSize=%d&pageNumber=%d" % (",".join(src["park_codes"]), ctx.today, last, size, page),
+                          api_key=key)
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            raise SourceError("API answer has no 'data' list")
+        out += each_item(src, ctx, items, lambda ev: _nps_event(src, ctx, last, ev, seen))
+        got += len(items)                # counted, not page * size: a page can be smaller than asked for
+        try:
+            if got >= int(data["total"]) or not items:
+                return out
+        except BAD_ITEM:
+            raise SourceError("API answer has no number of events to page by") from None
+    page_cap(src, ctx, pages)
+    return out
+
+
+def _nps_event(src, ctx, last, ev, seen):
+    """One park event: an entry for each of its days, and for each time of a day (a tour at 10 and at 2).
+    The contact person is not copied."""
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,60}", ev["id"]):
+        raise ValueError("event id %r" % ev["id"][:60])
+    if ev["id"] in seen:                 # the list moved while its pages were read
+        return []
+    seen.add(ev["id"])
+
+    def yes(name):
+        """True for a "true" of the answer, which has its booleans as text."""
+        return str(ev.get(name)).lower() == "true"
+
+    def text(name, size=300):
+        """A field without its markup, on one line."""
+        return re.sub(r"\s+", " ", html_to_text(ev.get(name) or "")).strip()[:size]
+
+    times, sun = {}, ""                  # start -> end; the longer one of two that start together
+    for t in [] if yes("isallday") else ev.get("times") or []:
+        start, end = clock_time(t.get("timestart")), clock_time(t.get("timeend"))
+        if not start and str(t.get("sunrisestart")).lower() == "true":
+            sun = "From sunrise" + (" to sunset." if str(t.get("sunsetend")).lower() == "true" else ".")
+        if start:
+            times[start] = max(filter(None, (times.get(start), end)), key=lambda x: (x < start, x), default=None)
+    off = {dt.datetime.strptime(x, "%m/%d/%Y").date() for x in ev.get("cancelleddatelist") or []}
+    single = not yes("isrecurring") and ev.get("datestart") == ev.get("dateend")
+    page = "https://www.nps.gov/planyourvisit/event-details.htm?id=" + ev["id"]
+    park, place, about = text("parkfullname"), text("location"), text("timeinfo")
+    book = web_link(ev.get("regresurl")) if yes("isregresrequired") else ""
+    notes = [x for x in ("Times: " + about if about else "", sun) if x]
+    if not times and not notes and not yes("isallday"):
+        notes = ["Time not announced."]
+    out = []
+    for day in sorted({dt.date.fromisoformat(x) for x in ev["dates"]}):
+        if not ctx.today <= day <= last:
+            continue
+        ident = ev["id"] if single else "%s@%s" % (ev["id"], day.strftime("%Y%m%d"))
+        for n, (start, end) in enumerate(sorted(times.items()) or [(None, None)]):
+            begin, finish = day, None
+            if start:
+                begin = dt.datetime.combine(day, start)
+                finish = dt.datetime.combine(day, end) if end and end != start else None
+                if finish and finish < begin:                      # 9 PM to 12:30 AM
+                    finish += dt.timedelta(days=1)
+            out += event_occs(
+                src, ctx, ident + (start.strftime("-%H%M") if n else ""), ev["title"], begin, finish,
+                match=", ".join(ev.get("tags") or []), status="CANCELLED" if day in off else "",
+                description=html_to_text(ev.get("description") or ""), category=", ".join(ev.get("types") or []),
+                venue=place or park, address=park if place else "", organizer=src.get("organizer") or park,
+                cost="Free" if yes("isfree") else text("feeinfo"),
+                registration=(text("regresinfo") or "Required") if yes("isregresrequired") else "",
+                registration_url=book, website=web_link(ev.get("infourl")), source_url=page, notes=list(notes))
     return out
 
 
@@ -2902,6 +3000,7 @@ ADAPTERS = {
     "iqm2": fetch_iqm2,
     "communico": fetch_communico,
     "localist": fetch_localist,
+    "nps_events": fetch_nps_events,
     "bibliocommons": fetch_bibliocommons,
     "revize_calendar": fetch_revize,
     "libcal": fetch_libcal,
@@ -2927,6 +3026,7 @@ REQUIRED_KEYS = {
     "iqm2": ("client",),
     "communico": ("base_url",),
     "localist": ("base_url",),
+    "nps_events": ("park_codes",),
     "bibliocommons": ("client",),
     "revize_calendar": ("base_url", "webspace"),
     "libcal": ("base_url",),
@@ -3907,6 +4007,7 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
             ss["last_attempt"] = iso(now_utc())
         # failed source: its entries are held as they are; warn only on every 4th failure after the threshold
         if err:
+            err = hide_private(err)
             unavailable.add(sid)
             counts["sources_failed"] += 1
             n = ss.get("failures", 0) + 1
@@ -4262,6 +4363,26 @@ def load_config(path):
                 raise ValueError("source %r: calendar_id must be the calendar's number" % s["id"])
             if s["type"] == "apptegy" and (type(s["organization"]) is not int or s["organization"] < 1):
                 raise ValueError("source %r: organization must be the school's number" % s["id"])
+            if "robots_disallow_ok" in s and (s["type"] != "ics_feed" or not isinstance(s["robots_disallow_ok"], bool)):
+                raise ValueError("source %r: robots_disallow_ok is for ics_feed only, true or false" % s["id"])
+            if "api_key" in s:
+                raise ValueError("source %r: write the API key into a file that only you can read (chmod 600) and "
+                                 "set api_key_file to its path" % s["id"])
+            for k in ("api_key_file", "api_key_env"):
+                if k in s and not (isinstance(s[k], str) and s[k]):
+                    raise ValueError("source %r: %s must be a text" % (s["id"], k))
+            if s.get("api_key_file"):        # neither error shows the value: it may be the key itself
+                s["api_key_file"] = os.path.expanduser(s["api_key_file"])
+                if not os.path.isabs(s["api_key_file"]):
+                    raise ValueError("source %r: api_key_file must be the full path of a file (or start with ~/)" % s["id"])
+            if not re.fullmatch(r"[A-Za-z_]\w*", s.get("api_key_env", "x"), re.A):
+                raise ValueError("source %r: api_key_env must be the name of an environment variable" % s["id"])
+            if s["type"] == "nps_events":
+                if not (isinstance(s["park_codes"], list) and
+                        all(isinstance(x, str) and re.fullmatch(r"[a-z]{4}", x) for x in s["park_codes"])):
+                    raise ValueError("source %r: park_codes must be a list of the parks' four letters, like ['bost']" % s["id"])
+                if not (s.get("api_key_file") or s.get("api_key_env")):
+                    raise ValueError("source %r: nps_events needs api_key_file (or api_key_env)" % s["id"])
             if not (isinstance(s.get("event_types", []), list) and all(isinstance(x, str) for x in s.get("event_types", []))):
                 raise ValueError("source %r: event_types must be a list of letters, like ['P']" % s["id"])
             check_filters(s, "source %r" % s["id"])
@@ -4270,29 +4391,46 @@ def load_config(path):
     return cfg
 
 
+def read_secret(path, var, environ, need):
+    """A password or key: from a file (must not be readable or writable by group or others) or, without
+    a path, from the environment variable var. need: what to say when there is neither. Never logged."""
+    if not path:
+        if not environ.get(var or "", ""):
+            raise PasswordError(need)
+        return environ[var]
+    try:
+        st = os.stat(path)
+        if st.st_mode & 0o077:
+            raise PasswordError("%s is accessible by group or others (mode %o); run: chmod 600 %s"
+                                % (path, st.st_mode & 0o777, path))
+        with open(path, encoding="utf-8") as f:
+            secret = f.read().strip("\r\n")
+    except OSError as e:
+        raise PasswordError("%s unreadable: %s" % (path, e.strerror or e))
+    if not secret:
+        raise PasswordError("%s is empty" % path)
+    return secret
+
+
 def read_password(g, environ=os.environ):
-    """The CalDAV password: from [global] password_file (must not be readable or writable by group
-    or others) or, without a file, from the environment variable named by password_env
-    (default TOWNCAL_PASSWORD). Never logged."""
-    pf = g.get("password_file")
-    if pf:
-        try:
-            st = os.stat(pf)
-            if st.st_mode & 0o077:
-                raise PasswordError("%s is accessible by group or others (mode %o); run: chmod 600 %s"
-                                    % (pf, st.st_mode & 0o777, pf))
-            with open(pf, encoding="utf-8") as f:
-                pw = f.read().strip("\r\n")
-        except OSError as e:
-            raise PasswordError("%s unreadable: %s" % (pf, e.strerror or e))
-        if not pw:
-            raise PasswordError("%s is empty" % pf)
-        return pw
+    """The CalDAV password: from [global] password_file or the environment variable named by
+    password_env (default TOWNCAL_PASSWORD)."""
     var = g.get("password_env", "TOWNCAL_PASSWORD")
-    pw = environ.get(var, "")
-    if not pw:
-        raise PasswordError("no password: set password_file in [global] or the environment variable %s" % var)
-    return pw
+    return read_secret(g.get("password_file"), var, environ,
+                       "no password: set password_file in [global] or the environment variable %s" % var)
+
+
+def read_api_key(src, environ=os.environ):
+    """The user's own API key of a source: from its api_key_file or the environment variable named by its
+    api_key_env. SourceError without one: only this source fails."""
+    try:
+        key = read_secret(src.get("api_key_file"), src.get("api_key_env"), environ,
+                          "no API key: the environment variable named by api_key_env is not set").strip()
+    except (PasswordError, UnicodeDecodeError) as e:
+        raise SourceError(str(e) if isinstance(e, PasswordError) else "%s is not a text file" % src["api_key_file"]) from None
+    if not re.fullmatch(r"[!-~]{1,500}", key):       # it goes into a header; the error must not show it
+        raise SourceError("the API key must be one word of plain characters")
+    return key
 
 
 @contextlib.contextmanager
@@ -4325,6 +4463,8 @@ _KNOWN_HOSTS = (
     ("libcal", r"([\w-]+)\.libcal\.com", "base_url", "https://%s.libcal.com"),
     ("assabet", r"([\w-]+)\.assabetinteractive\.com", "client", "%s"),
     ("recdesk", r"([\w-]+)\.recdesk\.com", "client", "%s"),
+    ("ics_feed", r"([\w-]+)\.municodemeetings\.com", "feed_url",
+     "https://%s.municodemeetings.com/calendar/ical/%%2A/calendar.ics"),
     ("librarycalendar_json", r"([\w-]+)\.librarycalendar\.com", "feed_url",
      "https://%s.librarycalendar.com/events/feed/json"))
 _NO_CLIENTS = {"www", "gateway", "cdn", "webapi", "api", "api2", "static", "assets", "support", "help"}
@@ -4424,6 +4564,10 @@ def find_sources(url, page, get, today):
     ics += ["https://www.meetup.com/%s/events/ical/" % m[1] for x, _t in [(url, "")] + links
             for m in [re.match(r"https?://(?:www\.)?meetup\.com/([\w-]{3,})/(?:events/?)?(?:[?#]|$)", x)]
             if m and m[1].lower() not in ("find", "topics", "cities", "help", "login", "register", "about", "apps", "pro", "blog", "meetup-pro")]
+    plugin = re.search(r"""(?i)["'](https?://[^"'<>\s]{1,500})?/wp-content/plugins/events-manager/""", page)
+    if plugin or re.search(r"""["']events-manager-js\b|\bem-event-meta-datetime\b|\bid=["']em-view-\d""", page):
+        base = plugin[1] if plugin and plugin[1] and host_of(plugin[1]) == host_of(url) else root
+        ics.insert(0, base + "/events.ics")     # the feed of all events, before the links to single ones
     if "livewhale" in low:
         ics.append(root + "/live/ical/events")
     if "sidearm" in low:
@@ -4559,6 +4703,9 @@ def cmd_discover(args, transport, say=functools.partial(print, flush=True)):
                     n, samples, errors, more = try_source(typ, keys, fetcher, tz, today)
                 except (FetchError, SourceError) as e:
                     say("# %s looked possible, but: %s" % (typ, log_safe(e)[:300]))
+                    if typ == "librarycalendar_json" and str(e).startswith("robots.txt disallows"):
+                        say("# LibraryCalendar lets in only the search engines and link previews that its robots.txt names, "
+                            "so towncal cannot read this library.")
                     continue
                 except Exception as e:  # noqa: BLE001  one hostile answer must not end the command
                     say("# %s looked possible, but: bug: %s" % (typ, log_safe("%s: %s" % (type(e).__name__, e))[:300]))
@@ -4570,7 +4717,7 @@ def cmd_discover(args, transport, say=functools.partial(print, flush=True)):
                     say("# it answers, but has nothing coming up: does the site itself show any events?")
                 for line in samples:
                     say("#   " + line)
-                if typ in _MEETING_TYPES:
+                if typ in _MEETING_TYPES or ".municodemeetings.com/" in keys.get("feed_url", ""):
                     say("# public meetings: best in a calendar of their own (README, \"Supported sources\")")
                 if typ in ("json_feed", "civicplus_calendar"):
                     say("# check the %s below: remove what you do not want" % ("fields" if typ == "json_feed" else "calendars"))

@@ -5,7 +5,7 @@
 # town's sources: see README.md "Supported sources". Check each site's robots.txt and terms first.
 # Test with:  towncal run --dry-run
 # No secrets in this file: the CalDAV password is in password_file (mode 0600) or in the
-# environment variable named by password_env.
+# environment variable named by password_env, an API key in the api_key_file of its source.
 
 [global]
 caldav_url = "http://127.0.0.1:5232"          # the CalDAV server (Radicale's default address here)
@@ -78,6 +78,7 @@ use_description = true     # false: leave the description out (it is still read 
 # max_events_per_page = 50
 
 # --- the public library (LibraryMarket LibraryCalendar JSON feed) ----------------------------
+# Most of these sites refuse programs in robots.txt and cannot be read: try "towncal discover" first.
 [[calendar.source]]
 id = "library"
 name = "Exampleton Public Library"
@@ -160,6 +161,23 @@ detail_max_age_hours = 72
 # base_url = "https://calendar.example.edu"
 # only_category = ['(?i)concert', '(?i)exhibit']
 
+# --- the programs of a national park (your own free API key, README "National parks") -----------
+# [[calendar.source]]
+# id = "acadia"
+# name = "Acadia National Park"
+# type = "nps_events"
+# park_codes = ["acad"]
+# api_key_file = "~/.config/towncal/nps.key"    # chmod 600
+
+# --- a public Google calendar (README "Google calendars") --------------------------------------
+# [[calendar.source]]
+# id = "garden-club"
+# name = "Exampleton Garden Club"
+# type = "ics_feed"
+# feed_url = "https://calendar.google.com/calendar/ical/exampletongarden%40example.org/public/basic.ics"
+# site_url = "https://gardenclub.example.org/events"
+# robots_disallow_ok = true          # your decision: Google's robots.txt refuses this address
+
 # --- a town website made with Revize -----------------------------------------------------------
 # [[calendar.source]]
 # id = "town-revize"
@@ -226,3 +244,8 @@ detail_max_age_hours = 72
 # type = "legistar"           # or "civicclerk", "escribe", "iqm2"
 # client = "exampleton"       # the town's name in the site's address
 # only_title = ['(?i)council', '(?i)school board']    # leave it out to take every board
+# [[calendar.source]]
+# id = "village"
+# name = "Village of Exampleton (meetings)"
+# type = "ics_feed"           # a town on Municode Meetings
+# feed_url = "https://exampleton-ex.municodemeetings.com/calendar/ical/%2A/calendar.ics"

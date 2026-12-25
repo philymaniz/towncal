@@ -35,7 +35,8 @@ towncal discover URL      # which source types fit a website? prints config bloc
 
 ## How it works
 
-1. **Fetch** each source politely: robots.txt is obeyed (also `Crawl-delay`), one request at a time
+1. **Fetch** each source politely: robots.txt is obeyed (also `Crawl-delay`; the one exception is a
+   calendar address for which you set `robots_disallow_ok`, see "Google calendars"), one request at a time
    per site with at least `min_delay` seconds (default 3) between them, conditional GET (ETag /
    Last-Modified) with a local cache, 3 tries on network errors, and a `429` / `503` with
    `Retry-After` stops that site for at least 10 minutes. A failing source is retried after 1, 2,
@@ -116,7 +117,7 @@ It reads the page (from a home page also up to three of its calendar pages), tri
 with one short read each, and prints a `[[calendar.source]]` block for each one that works, with the
 number of events and a few titles. It needs no config and changes nothing. Compare the titles with the
 site before you paste a block. It obeys robots.txt and the pause that a site asks for, so it can take a
-few minutes. It does not know `mlb_schedule` and `nhl_schedule`, and it cannot see what a page builds
+few minutes. It does not know `mlb_schedule`, `nhl_schedule` and `nps_events`, and it cannot see what a page builds
 with scripts only. When it finds nothing, open the site's events page and look at the URL and the page
 source:
 
@@ -126,10 +127,11 @@ source:
 | `jsonld_sitemap` | Any site whose event pages carry schema.org `Event` data (Wix event pages, many WordPress and Squarespace sites) | View the source of one event page and look for `<script type="application/ld+json">` with `"@type": "Event"`. Then find the sitemap that lists the event pages: start at `https://<site>/sitemap.xml` (often an index; on Wix it is `event-pages-sitemap.xml`). Set `sitemap_url` to it. Pages are refetched only when the sitemap's `lastmod` changes or after `page_max_age_hours`. |
 | `tribe_events` | WordPress with The Events Calendar (StellarWP) | `https://<site>/wp-json/tribe/events/v1/events` returns JSON. Set `base_url` to the site's root. Some sites label local times as UTC; keep `times_are_local = true` unless the times come out wrong. |
 | `ics_feed` | Any plain iCalendar (`.ics`) subscription feed: sports schedules, school calendars, club calendars | The "subscribe" or "add to calendar" link of the site (`webcal://` becomes `https://`). Set `feed_url`. Each VEVENT becomes an entry: start and end (time zones, UTC, all-day dates; an all-day event over several days becomes one entry per day), title, place, link, description and `STATUS:CANCELLED`. Repeating events (RRULE) are expanded inside the horizon; see below. |
-| `librarycalendar_json` | LibraryMarket LibraryCalendar (many public libraries) | Event pages look like `https://<name>.librarycalendar.com/event/<id>` (or the library's own domain). The JSON feed is `/events/feed/json` on the same host. Set `feed_url`, and `include_program_types` to the program types you want (the names shown in the site's filter). |
+| `librarycalendar_json` | LibraryMarket LibraryCalendar (many public libraries) | **Refused by the platform by default:** its robots.txt (seen December 2026, the same file at each of the few sites looked at) lets in named search engines and link previews only, and towncal obeys it, so expect this type to fail with "robots.txt disallows". It works only for a library whose robots.txt permits it. Event pages look like `https://<name>.librarycalendar.com/event/<id>` (or the library's own domain). The JSON feed is `/events/feed/json` on the same host. Set `feed_url`, and `include_program_types` to the program types you want (the names shown in the site's filter). |
 | `communico` | Communico (public libraries) | The events page is at `https://<name>.libnet.info/events`. Set `base_url` to `https://<name>.libnet.info`. For one branch only: `only_venue = ['(?i)^north branch']`. |
 | `bibliocommons` | BiblioCommons (public libraries) | The events page is at `https://<client>.bibliocommons.com/events`. Set `client`. A big library has hundreds of events a week: use `only_venue` for your branch and a small `days_ahead`. Some libraries refuse programs; leave those alone. |
 | `localist` | Localist (universities, city guides) | `https://<site>/api/2/events` returns JSON. Set `base_url` to the site's root. An event over several days becomes one entry per day. |
+| `nps_events` | US National Park Service: the programs, tours and walks of any national park | Needs your own free API key, see "National parks" below. Set `park_codes` to the four letters in the park's address: `https://www.nps.gov/acad/` is `['acad']`. |
 | `revize_calendar` | Revize municipal websites | The page source names `revize.com` and has a line `RZ.webspace = "<name>"`. Set `base_url` to the site's root and `webspace` to that name. The whole calendar, with its past, comes as one file (some megabytes on an old site). |
 | `libcal` | LibCal by Springshare (public and university libraries) | The calendar is at `https://<name>.libcal.com/`. Set `base_url` to that address. All public calendars of the library are read; for one of them set `calendar_id` to its number (the `cal[]=` or `cid=` number in the links of the calendar page). For one branch: `only_venue = ['(?i)^central']`. The staff contact and the number of free seats are not copied. |
 | `assabet` | Assabet Interactive (public libraries, mostly New England) | The calendar is at `https://<client>.assabetinteractive.com/calendar/`. Set `client`. One page is read per month. |
@@ -152,6 +154,7 @@ follow only some boards, use `only_title`, for example `only_title = ['(?i)counc
 | `civicclerk` | CivicClerk (CivicPlus) | The meeting portal is at `https://<client>.portal.civicclerk.com`. Set `client`. The entries link to the portal, not to the single meeting. |
 | `escribe` | eSCRIBE | The meeting calendar is at `https://pub-<client>.escribemeetings.com`. Set `client` (without `pub-`). |
 | `iqm2` | IQM2, also called Accela Meeting Portal | The meeting calendar is at `https://<client>.iqm2.com/Citizens/Calendar.aspx`. Set `client`. These sites ask for 60 seconds between two requests, so the source takes a minute. |
+| `ics_feed` | Municode Meetings (CivicPlus) | The meeting calendar is at `https://<client>.municodemeetings.com/calendar`. Set `feed_url = "https://<client>.municodemeetings.com/calendar/ical/%2A/calendar.ics"`. The feed has no end times, and its entries do not get the category "Public meeting". Some towns have only a table on that page and no feed. |
 
 **Repeating events in `ics_feed`.** A series is expanded in its own time zone inside today and
 `horizon_days` (FREQ DAILY, WEEKLY, MONTHLY and YEARLY with INTERVAL, COUNT, UNTIL, BYDAY with
@@ -194,6 +197,44 @@ The other fields are `all_day`, `address`, `description`, `category`, `url`, `st
 or 23:59, is an all-day entry. Do not map fields with a person's name, phone number or mail address.
 If the log says `duplicate_ids`, the id is not unique per day: write `id = ["event_id", "event_date"]`.
 
+**National parks.** `nps_events` reads the events of the
+[National Park Service API](https://www.nps.gov/subjects/developer/). Get a free key there (it asks
+for a name and a mail address), write it into a file that only you can read, and name the file:
+
+```toml
+[[calendar.source]]
+id = "acadia"
+name = "Acadia National Park"
+type = "nps_events"
+park_codes = ["acad"]                    # several parks: ["acad", "bost"]
+api_key_file = "~/.config/towncal/nps.key"   # chmod 600; or api_key_env = "NAME_OF_A_VARIABLE"
+```
+
+The key is sent to the API only, never logged and never accepted in the config itself. Without a
+working key only this source fails. A tour at 10 and at 2 becomes two entries a day, and a big park has
+hundreds of them a week: use `only_title`, `only_category` or a small `days_ahead`. The categories are
+the park's event types ("Guided Tour", "Talk"); the filters also see its tags. The contact person of
+an event is not copied.
+
+**Google calendars.** Many clubs and towns keep a public Google calendar. Its iCal address
+(`https://calendar.google.com/calendar/ical/<calendar id>/public/basic.ics`) works in every calendar
+program, but Google's robots.txt refuses all of `calendar.google.com` to programs that crawl the web.
+towncal therefore does not read it, unless you decide for this one address that towncal reads it for
+you as your calendar program would:
+
+```toml
+type = "ics_feed"
+feed_url = "https://calendar.google.com/calendar/ical/.../public/basic.ics"
+robots_disallow_ok = true
+```
+
+The setting exists for `ics_feed` only and is off by default; `towncal discover` never uses it. robots.txt
+is still read, its `Crawl-delay` and the usual pause are kept, and every run logs a line
+`robots_disallow_ok`. Use it only for an address that its owner gives out for subscribing. The "secret
+address" of a Google calendar (`.../private-<letters>/basic.ics`) opens the whole calendar to whoever
+has it: towncal leaves it out of its entries and its log, but it stands in your config and in the cache,
+so keep both private.
+
 **Tried addresses for the general types** (December 2026; each source needs its `id` and `name` too):
 
 | What | Source |
@@ -204,13 +245,27 @@ If the log says `duplicate_ids`, the id is not unique per day: write `id = ["eve
 | Rocket launches | `type = "json_feed"`, `url = "https://ll.thespacedevs.com/2.3.0/launches/upcoming/?limit=20&mode=list"`, `items = "results"`, `fields = {id = "id", title = "name", start = "net"}` |
 | A college team | `type = "ics_feed"`, `feed_url = "https://<team site>/calendar.ashx/calendar.ics"` (sites by Sidearm Sports) |
 
+**Calendars of WordPress sites.** There are many calendar plugins. `towncal discover` recognises the
+two that can be read well:
+
+- *The Events Calendar*: `type = "tribe_events"`.
+- *Events Manager*: `type = "ics_feed"`, `feed_url = "https://<site>/events.ics"`. The site gives at most
+  its next 50 events (its owner can change that). Look at one entry in summer and one in winter: a site
+  whose WordPress is set to a fixed offset such as "UTC+0" instead of a city sends times that are an hour
+  off for half of the year.
+
+The feed of *My Calendar* (`/feed/my-calendar-ics/`) holds only the current month and can show dates
+that the site has taken out of a series, so it is not recommended. For another plugin look for an iCal
+link on the calendar page, or try `towncal discover`.
+
 **Why not the iCal feeds?** CivicPlus and The Events Calendar also offer plain iCal exports, and
 those are fine to subscribe to directly if they give you what you need. towncal reads the richer
 sources because they carry what the feeds lose or garble: one entry per day with that day's hours
 for multi-day events, the place and address from the detail page, the category for filtering,
 the organizer's own page for its own events, cancellation and postponement marks, and rain dates.
 It also needs one stable key per event to merge several sites into one entry and update it in
-place. Some sites block their iCal export in robots.txt, and towncal respects that.
+place. Some sites block their iCal export in robots.txt, and towncal respects that unless you decide
+otherwise for a single address (`robots_disallow_ok`).
 
 Please respect each site's terms and robots.txt, keep the default request pacing (`min_delay`,
 the cache and the default run frequency of a few times a day), and stop if a site asks you to.
@@ -315,10 +370,11 @@ An event that lasts longer than 31 days (an exhibition, a season) is left out; t
 | `jsonld_sitemap` | `sitemap_url`, `page_max_age_hours` (12), `skip_lastmod_older_than_days` (400), `use_offers` (false: take the price from `offers`), `use_description` (true), `allowed_hosts` (other hosts whose pages the sitemap may list; default none), `max_pages` (300 per run), `max_events_per_page` (50). Sitemap indexes and `.gz` sitemaps are not read: use the plain `urlset` sitemap |
 | `tribe_events` | `base_url`, `times_are_local` (true), `max_pages` (5) |
 | `librarycalendar_json` | `feed_url`, `include_program_types` (empty = all), `venue`, `address` (used when an event names only the branch) |
-| `ics_feed` | `feed_url`, `site_url` (link for events without their own URL), `max_feed_bytes` (5 MiB), `use_description` (true), `keep_alarms` (false: copy up to three relative display alarms such as `TRIGGER:-PT15M`), `keep_uids` (false, see below), `robots_unavailable_ok` (false: a robots.txt that answers 5xx or not at all counts as no rules; some feed hosts serve only the feed paths; a robots.txt that exists is always obeyed) |
+| `ics_feed` | `feed_url`, `site_url` (link for events without their own URL), `max_feed_bytes` (5 MiB), `use_description` (true), `keep_alarms` (false: copy up to three relative display alarms such as `TRIGGER:-PT15M`), `keep_uids` (false, see below), `robots_unavailable_ok` (false: a robots.txt that answers 5xx or not at all counts as no rules; some feed hosts serve only the feed paths; a robots.txt that exists is still obeyed), `robots_disallow_ok` (false: true reads the `feed_url` although robots.txt refuses it, see "Google calendars") |
 | `legistar`, `civicclerk`, `escribe`, `iqm2` | `client` (the town's name in the site's address), `days_ahead` (the calendar's `horizon_days`: ask for fewer days), `use_description` (true), `max_feed_bytes` (5 MiB); `max_pages` (`legistar` 5 pages of 500 meetings, `civicclerk` 20 pages of 15) |
 | `communico`, `localist` | `base_url`, `days_ahead` (60), `use_description` (true), `max_feed_bytes` (5 MiB); `address` (`communico`: the library's address, the feed has none), `max_pages` (`localist`: 20 pages of 100) |
 | `bibliocommons` | `client`, `days_ahead` (30), `max_pages` (20 pages of 50), `use_description` (true), `max_feed_bytes` (5 MiB) |
+| `nps_events` | `park_codes`, `api_key_file` or `api_key_env`, `days_ahead` (30), `max_pages` (20 pages of 50), `use_description` (true), `max_feed_bytes` (5 MiB) |
 | `revize_calendar` | `base_url`, `webspace`, `cms_host` (`cms6.revize.com`), `website` (link for events without their own page), `use_description` (true), `max_feed_bytes` (5 MiB) |
 | `libcal` | `base_url`, `calendar_id` (all), `days_ahead` (60), `max_pages` (20 pages of 48) |
 | `assabet` | `client`, `days_ahead` (60) |

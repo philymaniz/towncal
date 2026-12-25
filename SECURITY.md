@@ -12,6 +12,9 @@ What the tool trusts, so you know where a problem would matter:
 - The CalDAV password is read from `password_file` (refused when the group or others can read or
   write it) or from an environment variable. It is sent only to `caldav_url` (HTTP Basic auth; use
   HTTPS for anything that is not on the same machine) and never printed or logged.
+- An API key of a source (`nps_events`) is read the same way (`api_key_file` or `api_key_env`), sent
+  only to that API over HTTPS, not to a redirect target, and never logged or cached. A key in the
+  config itself is refused.
 - Everything fetched from the sources is untrusted: HTML, XML sitemaps and JSON are parsed with the
   standard library, values are escaped into iCalendar text, and a source can only cause additions
   and updates of towncal's own items inside the configured collection (`<collection>/<32 hex>.ics`,

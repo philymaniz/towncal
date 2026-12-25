@@ -83,6 +83,33 @@ class TestDiscover(unittest.TestCase):
             found = es.find_sources("https://s.example/events", page, lambda u: None, dt.date.today())
             self.assertEqual(found, [(typ, keys)], page)
 
+    def test_municode_meetings_by_the_address_alone(self):
+        ics = "https://exampleton-ex.municodemeetings.com/calendar/ical/%2A/calendar.ics"
+        for url, pages in (("https://exampleton-ex.municodemeetings.com/calendar", {}),
+                           ("https://town.example/", {"https://town.example/":
+                                                      '<a href="https://exampleton-ex.municodemeetings.com/">Agendas</a>'})):
+            rc, src, text, calls = discover(url, {ics: FEED, **pages})
+            self.assertEqual((rc, [(s["type"], s["feed_url"]) for s in src]), (0, [("ics_feed", ics)]), text)
+            self.assertIn("in a calendar of their own", text)
+            self.assertEqual(calls, [*pages, ics])
+        self.assertNotIn("in a calendar of their own", discover("https://s.example/all.ics", {"https://s.example/all.ics": FEED})[2])
+
+    def test_events_manager_whole_calendar_before_a_single_event(self):
+        page = ('<link href="%s/wp-content/plugins/events-manager/includes/css/events-manager.min.css?ver=7">'
+                '<a href="https://club.example/events/fair/ical/">iCal</a><a href="webcal://club.example/events/fair/ical/">+</a>')
+        for base in ("https://club.example", "https://club.example/blog", "https://cdn.example"):
+            found = es.find_sources("https://club.example/events/", page % base, lambda u: None, dt.date.today())
+            root = "https://club.example" if "cdn" in base else base
+            self.assertEqual(found[0], ("ics_feed", {"feed_url": root + "/events.ics"}))
+        # an optimiser has renamed the plugin's files: its ids and class names are left
+        for mark in ('<script id="events-manager-js-extra">var EM = {};</script>', '<div class="em em-view-container" id="em-view-3">',
+                     '<div class="em-item-meta-line em-event-date em-event-meta-datetime">'):
+            self.assertEqual(es.find_sources("https://club.example/", mark, lambda u: None, dt.date.today()),
+                             [("ics_feed", {"feed_url": "https://club.example/events.ics"})], mark)
+        # a plugin with a longer name is another one
+        self.assertEqual(es.find_sources("https://club.example/", '<link href="/wp-content/plugins/events-manager-x/a.css">',
+                                         lambda u: None, dt.date.today()), [])
+
     def test_civicplus_calendars_get_their_names(self):
         page = '<select><option value=""> - </option><option value="?CID=14">Main &amp; more (2)</option></select>'
         found = es.find_sources("https://town.example/", '<a href="/Calendar.aspx">Calendar</a>',
@@ -140,6 +167,19 @@ class TestDiscover(unittest.TestCase):
             "https://t.example/Calendar.aspx", page, lambda u: None, dt.date.today())[0][1])
         self.assertEqual(list(tomllib.loads("[[calendar]]\n" + block)), ["calendar"])
         self.assertNotIn("\x1b", block)
+
+    def test_librarycalendar_refuses_programs(self):
+        """The robots.txt of the platform lets in named search engines only: said plainly, not read."""
+        robots = "User-agent: *\nAllow: /core/*.css$\n\nUser-agent: *\nDisallow: /\n\nUser-agent: Examplebot\nDisallow: /user/\n"
+        for url, pages in (("https://exam.librarycalendar.com/events", {}),
+                           ("https://library.example/", {"https://library.example/":
+                                                         '<a href="https://exam.librarycalendar.com/events/month">Events</a>'})):
+            rc, src, text, calls = discover(url, {"https://exam.librarycalendar.com/robots.txt": robots, **pages})
+            self.assertEqual((rc, src), (1, []))
+            self.assertIn("LibraryCalendar lets in only the search engines", text)
+            self.assertFalse([c for c in calls if "librarycalendar" in c])
+        _rc, _src, text, _calls = discover("https://exam.librarycalendar.com/events", {})      # no robots.txt, no feed
+        self.assertNotIn("lets in only", text)
 
     def test_few_requests_and_robots(self):
         links = "".join('<a href="/events/%d">Event %d</a>' % (i, i) for i in range(50))

@@ -13,7 +13,13 @@ reports of CalDAV servers other than Radicale that towncal works (or fails) with
   If-Match / If-None-Match on every write. A change that loosens one of them needs a good reason
   and a test.
 - Be polite to the sites: obey robots.txt, keep the default pacing and the cache, and do not add a
-  source type that needs a login, an API key or getting around a block.
+  source type that needs a login or getting around a block.
+- A source type may need an API key when the key is free, the user gets it in their own name and the
+  provider offers it for this use. It is read with `read_api_key` (a private file or an environment
+  variable), sent as a header to that provider only, and never logged. No shared or built-in keys.
+- Only the user can decide to read an address that robots.txt refuses, for one address they wrote
+  themselves (`robots_disallow_ok`, `ics_feed` only, off by default). No other type gets that setting,
+  and `towncal discover` never uses it.
 - Test fixtures must be made up. Do not paste real pages with real people's names, addresses or
   phone numbers; copy the shape and invent the content.
 - Contributions are accepted under the project's licence, GPL version 3 or later (`LICENSE`).
