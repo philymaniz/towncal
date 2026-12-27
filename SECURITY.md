@@ -18,10 +18,11 @@ What the tool trusts, so you know where a problem would matter:
 - Everything fetched from the sources is untrusted: HTML, XML sitemaps and JSON are parsed with the
   standard library, values are escaped into iCalendar text, and a source can only cause additions
   and updates of towncal's own items inside the configured collection (`<collection>/<32 hex>.ics`,
-  items that carry `X-EVENT-SYNC-KEYS`). A malformed source should make that source fail, never
+  items that carry `X-EVENT-SYNC-KEYS`), or in the calendar file. In a calendar with `mirror_delete` it can
+  also cause the deletion of towncal's own items, within `max_changes_per_run`. A malformed source should make that source fail, never
   crash the run or touch other items.
 - The CalDAV server is trusted to answer honestly; towncal still refuses to write outside the
-  collection, never sends DELETE and writes with If-Match / If-None-Match so it cannot overwrite a
-  change it has not seen.
+  collection, sends DELETE only for a calendar with `mirror_delete`, and writes and deletes with
+  If-Match / If-None-Match so it cannot overwrite a change it has not seen.
 - The state directory (state, HTTP cache, lock file) should be private to the user that runs
   towncal; give the CalDAV account access to the one calendar towncal writes, nothing else.

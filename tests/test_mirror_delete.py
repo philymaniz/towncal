@@ -7,6 +7,8 @@ Run:  python -m unittest discover -s tests
 import contextlib
 import io
 import json
+import os
+import tempfile
 import unittest
 
 from test_towncal import COLL, Env, es
@@ -170,6 +172,55 @@ class TestMirrorDelete(unittest.TestCase):
         self.held(e)
         self.assertTrue(e.levels("warn") and "source_suspicious" in e.levels("warn")[0])
 
+    def dropped(self, was, now):
+        many = [("g%d@x" % i, "GAME %d" % i, "202612%02dT020000Z" % (10 + i % 20), "202612%02dT033000Z" % (10 + i % 20))
+                for i in range(was)]
+        e = menv(f1=many, f2=(("g-other@x", "OTHER", "20270110T020000Z", "20270110T033000Z"),), max_changes_per_run=60)
+        run(e, force=True)
+        e.web.pages[FEED] = feed(*(game(*g) for g in many[:now]))
+        return e, many
+
+    def test_drop_is_held_for_every_run_of_three_days(self):
+        e, _ = self.dropped(10, 2)
+        for n in range(12):                                     # 12 runs, 6 h apart = 2 days 18 h
+            self.held(e)
+            self.assertTrue(any("mirror_delete_held" in t and "entries=8" in t and "dropped from 10 to 2" in t
+                                for t in e.levels("info")), (n, e.lines))
+            self.assertEqual(sum("source_suspicious" in t for t in e.levels("warn")), 1 if n == 0 else 0)
+        rc, c = run(e)                                          # 3 days after the first: it is real
+        self.assertEqual((c["deleted"], len(e.dav.items)), (8, 3))
+        self.assertTrue(any("source_drop_accepted" in t and "lasted 3 days" in t for t in e.levels("warn")))
+        rc, c = run(e)
+        self.assertEqual((c["deleted"], c["unchanged"]), (0, 3))
+        self.assertFalse(any("source_suspicious" in t for _l, t in e.lines))
+
+    def test_drop_is_accepted_with_force(self):
+        e, _ = self.dropped(10, 2)
+        self.held(e)
+        rc, c = run(e, dry_run=True, force=True)
+        self.assertEqual((c["deleted"], len(e.dav.items)), (8, 11))
+        self.held(e)                                            # the dry run accepted nothing
+        rc, c = run(e, force=True)
+        self.assertEqual((c["deleted"], len(e.dav.items)), (8, 3))
+
+    def test_a_recovered_source_starts_over(self):
+        e, many = self.dropped(10, 2)
+        self.held(e)
+        e.web.pages[FEED] = feed(*(game(*g) for g in many))
+        run(e, advance_h=96)
+        e.web.pages[FEED] = feed(game(*many[0]), game(*many[1]))
+        self.held(e)                                            # a new drop, not one of 4 days ago
+
+    def test_a_failed_read_starts_over(self):
+        e, many = self.dropped(10, 2)
+        self.held(e)
+        good = e.web.pages[FEED]
+        e.web.pages[FEED] = "<html>maintenance</html>"
+        run(e)
+        e.web.pages[FEED] = good
+        run(e, advance_h=96)
+        self.assertEqual(len(e.dav.items), 11)
+
     def test_guard_offline(self):
         e = menv()
         run(e)
@@ -317,8 +368,9 @@ class TestConfig(unittest.TestCase):
     def load(self, extra):
         import os
         import tempfile
-        d = tempfile.mkdtemp(dir=os.environ.get("TMPDIR", "/dev/shm") if os.path.isdir("/dev/shm") else None)
-        p = os.path.join(d, "c.toml")
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        p = os.path.join(d.name, "c.toml")
         with open(p, "w") as f:
             f.write('[global]\ncaldav_url = "https://cal.example.org"\ncaldav_user = "u"\npassword_file = "x"\n'
                     'state_dir = "x"\nuser_agent = "t"\n[[calendar]]\nname = "c"\ncollection = "/u/c/"\n'
@@ -333,6 +385,26 @@ class TestConfig(unittest.TestCase):
                     "adopt_any_file_name = true"):
             with self.assertRaises(ValueError, msg=bad):
                 self.load(bad)
+
+
+class TestOwnFiles(unittest.TestCase):
+    def test_item_with_an_impossible_date_is_read(self):
+        for val in ("DTSTART;VALUE=DATE:20261332", "DTSTART:20260231T120000"):
+            ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\n%s\r\nSUMMARY:t\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n" % val
+            ex = es.parse_existing(COLL + "x.ics", '"1"', ics)
+            self.assertEqual((ex.day, ex.start, ex.uid), (None, None, "x"))
+
+    def test_state_is_not_written_through_a_link(self):
+        with tempfile.TemporaryDirectory() as d:
+            other = os.path.join(d, "other")
+            with open(other, "w") as f:
+                f.write("keep")
+            state = es.State(os.path.join(d, "state.json"))
+            os.symlink(other, state.path + ".tmp")
+            state.save()
+            with open(other) as f:
+                self.assertEqual(f.read(), "keep")
+            self.assertFalse(os.path.islink(state.path))
 
 
 if __name__ == "__main__":

@@ -2,7 +2,8 @@
 #
 # Copy it to ~/.config/towncal/towncal.toml (or point --config / $TOWNCAL_CONFIG at it) and
 # replace the made-up town "Exampleton" and every example.org / example.com URL with your own
-# town's sources: see README.md "Supported sources". Check each site's robots.txt and terms first.
+# town's sources: see README.md "Your first calendar" and "Supported sources". Delete the example
+# sources that you do not replace. Check each site's robots.txt and terms first.
 # Test with:  towncal run --dry-run
 # No secrets in this file: the CalDAV password is in password_file (mode 0600) or in the
 # environment variable named by password_env, an API key in the api_key_file of its source.
@@ -13,7 +14,7 @@ caldav_user = "towncal"
 password_file = "~/.config/towncal/caldav.pass" # chmod 600; or leave this out and set TOWNCAL_PASSWORD
 # password_env = "TOWNCAL_PASSWORD"
 state_dir = "~/.local/state/towncal"           # state.json, HTTP cache, lock file
-# user_agent = "towncal/0.1.0 (+https://your-site.example/contact)"   # default: towncal/<version>
+# user_agent = "towncal (+https://your-site.example/contact)"   # default: towncal/<version>
 timeout = 30
 min_delay = 3              # seconds between requests to one site (robots.txt Crawl-delay wins if longer)
 source_alert_after = 4     # consecutive failures of one source before a warn line (then every 4th)
@@ -27,6 +28,8 @@ syslog_facility = "user"
 [[calendar]]
 name = "exampleton-events"
 collection = "/towncal/exampleton-events/"   # /<user>/<calendar>/ on Radicale; any path on other servers
+# file = "~/exampleton.ics"   # no CalDAV server: a calendar file INSTEAD of collection (then caldav_url,
+#                             # caldav_user and password_file can go too; README "A calendar in a file")
 display_name = "Exampleton Events"
 description = "Public community events in Exampleton, synchronized automatically."
 color = "#2E7D32FF"
@@ -143,6 +146,8 @@ detail_max_age_hours = 72
 # feed_url = "https://feeds.example.com/exampleton-hawks/schedule.ics"
 # site_url = "https://hawks.example.com/schedule"
 # keep_alarms = false
+# times_are_local = false     # true: the feed's clock times are right but its time zone is wrong
+#                             # (README "Times that are hours off")
 
 # --- a library on Communico, one branch of it --------------------------------------------------
 # [[calendar.source]]

@@ -5,6 +5,7 @@ real client).
 Run:  python3 -m unittest discover -s tests
 """
 import datetime as dt
+import os
 import re
 import tempfile
 import unittest
@@ -61,6 +62,47 @@ def old_item(uid, summary, start, end):
             game(uid, summary, start, end) + "\r\nEND:VCALENDAR\r\n")
 
 
+class TestTimesAreLocal(unittest.TestCase):
+    """A site whose software is set to UTC+0 writes its clock times with a Z (or TZID=UTC)."""
+
+    def starts(self, body, today=dt.date(2026, 10, 20), **over):
+        e = env(body, source=source(**over))
+        e.today = today
+        self.assertEqual(e.run()[1]["parse_errors"], 0)
+        return sorted(re.search(r"\nDTSTART([^\r]*)", x)[1] + " " + re.search(r"\nDTEND([^\r]*)", x)[1]
+                      for x in (text.split("BEGIN:VEVENT")[1] for _tag, text in e.dav.items.values()))
+
+    def test_the_clock_time_counts_in_summer_and_winter(self):
+        body = feed(vevent("a@example.org", "Fair", "20261024T180000Z", "20261024T200000Z"),
+                    vevent("b@example.org", "Market", "DTSTART;TZID=UTC:20261107T090000", "DTEND;TZID=UTC:20261107T120000"),
+                    vevent("c@example.org", "Holiday", "DTSTART;VALUE=DATE:20261111", "DTEND;VALUE=DATE:20261112"))
+        ny = ";TZID=America/New_York:"
+        day = ";VALUE=DATE:20261111 ;VALUE=DATE:20261112"
+        self.assertEqual(self.starts(body, times_are_local=True), [
+            ny + "20261024T180000 " + ny + "20261024T200000", ny + "20261107T090000 " + ny + "20261107T120000", day])
+        for off in ({}, {"times_are_local": False}):         # off: the feed's word counts
+            self.assertEqual(self.starts(body, **off), [
+                ny + "20261024T140000 " + ny + "20261024T160000", ny + "20261107T040000 " + ny + "20261107T070000", day])
+
+    def test_a_series_with_its_exceptions_over_the_clock_change(self):
+        # weekly at 21:00 from 21 October: 28 October left out, 4 November moved to 19:30, last one 18 November
+        body = feed(vevent("s@example.org", "Open Stage", "20261021T210000Z", "20261021T220000Z",
+                           ["RRULE:FREQ=WEEKLY;UNTIL=20261118T210000Z", "EXDATE:20261028T210000Z", "RDATE:20261120T210000Z"]),
+                    vevent("s@example.org", "Open Stage", "20261104T193000Z", "20261104T203000Z",
+                           ["RECURRENCE-ID:20261104T210000Z"]))
+        got = [x.split(" ")[0].split(":")[1] for x in self.starts(body, times_are_local=True)]
+        self.assertEqual(got, ["20261021T210000", "20261104T193000", "20261111T210000", "20261118T210000", "20261120T210000"])
+
+    def test_it_must_be_true_or_false(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".toml") as f:
+            f.write('[global]\ncaldav_url = "http://127.0.0.1:5232"\ncaldav_user = "u"\n[[calendar]]\nname = "a"\n'
+                    'display_name = "A"\ntimezone = "UTC"\ncollection = "/u/a/"\n[[calendar.source]]\nid = "x"\n'
+                    'type = "ics_feed"\nfeed_url = "%s"\ntimes_are_local = "false"\n' % FEED)
+            f.flush()
+            with self.assertRaisesRegex(ValueError, "times_are_local must be true or false"):
+                es.load_config(f.name)
+
+
 class TestShapes(unittest.TestCase):
     """Feeds as two platforms write them (made-up events)."""
 
@@ -94,7 +136,7 @@ class TestParse(unittest.TestCase):
         text = feed("BEGIN:VTIMEZONE\r\nTZID:X\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nEND:STANDARD\r\n"
                     "END:VTIMEZONE", vevent("a1", "Long\r\n  title", "20261210T190000Z", extra=ALARM),
                     "BEGIN:VTODO\r\nUID:t\r\nSUMMARY:todo\r\nEND:VTODO")
-        evs = es.ics_components(text)
+        evs, _whole = es.ics_components(text)
         self.assertEqual(len(evs), 1)
         self.assertEqual(evs[0]["SUMMARY"][0][1], "Long title")
         self.assertEqual(evs[0]["_alarms"][0]["TRIGGER"][1], "-PT15M")
@@ -286,10 +328,10 @@ class TestFeedSync(unittest.TestCase):
         self.assertIn("too large", e.state.data["calendars"][e.cal["name"]]["sources"]["team"]["last_error"])
 
     def test_private_address_refused(self):
-        import os
-        import tempfile
         web = Web({FEED: feed(vevent("a", "One", "20261210T190000"))})
-        f = es.Fetcher(tempfile.mkdtemp(), "t", transport=web, sleep=lambda s: None,
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        f = es.Fetcher(tmp.name, "t", transport=web, sleep=lambda s: None,
                        resolver=lambda host: ["10.0.0.5"])
         ctx = es.Ctx(f, TZ, dt.date(2026, 12, 8), dt.date(2027, 12, 8), lambda *a: True)
         with self.assertRaisesRegex(es.FetchError, "non-public"):

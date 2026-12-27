@@ -5,6 +5,98 @@ All notable changes to this project are written down here. The format follows
 [Semantic Versioning](https://semver.org/). The version is written in `towncal.py` (`VERSION`,
 `towncal --version`) and in `pyproject.toml`.
 
+## [0.6.0] - 2026-12-27
+
+**The first run after this update** may rewrite many entries once: those of `escribe` (ends) and of feeds
+with an older character set (letters). A calendar with more than `max_changes_per_run` of them writes nothing
+and warns `too_many_changes`; look at `towncal run --dry-run`, then run `towncal run --force` once.
+A sitemap source of which over 30% of the pages have long been gone (404) holds the deletes of `mirror_delete`
+once for 3 days (`source_suspicious`), because those pages no longer count.
+
+### Added
+
+- A calendar can be an `.ics` file on this computer (`file`) in place of a collection on a CalDAV
+  server, with the same filters, merging, cancellations and safety rules. The file is replaced in one
+  step and only when its content changes; a file that towncal did not write is left alone.
+- `times_are_local` for `ics_feed` (off by default): for sites that label their local times as UTC.
+- `towncal discover` finds lists of events deeper inside a JSON answer, such as one list for each part
+  of a country, and prints a block for each; it also reads GeoJSON (`properties`).
+- `towncal discover` finds the iCalendar feeds of OpenAgenda (towns and culture in France and beyond)
+  and of Engage by Campus Labs (student events); both are read with `ics_feed`.
+
+### Fixed
+
+- A source that suddenly returns far fewer items held the deletes of `mirror_delete` for one run only.
+  It now holds them until the drop has lasted 3 days of good reads, or until `run --force`, also when the
+  state file is lost in the meantime.
+- Many event pages of a sitemap that answer 404 or 410 at once (3 or more, over 30%) are held and reported
+  like such a drop; their events were deleted in the same run.
+- The temporary state file is made new, never written through a link left in the state folder.
+- An item in the collection with an impossible date no longer ends the whole run.
+- `mirror_delete`: one page of a site that could not be read (an error, a timeout, a request to wait, a
+  maintenance page) took the events of that page away. A page that cannot be read now holds the deletes
+  of that run; the last good copy of an event page is used in the meantime. Deletes also wait when a
+  write of the same run failed (a warning in every 4th such run in a row), and when the state file is new and
+  so the usual size of a source is not known.
+- An answer that ends too early is an error: a body shorter than its Content-Length, an iCalendar file that
+  ends inside an entry. Half a feed looked like one with fewer events, and stayed in the cache. A feed that
+  only lacks its last line `END:VCALENDAR` is read as before, but nothing is deleted from a mirror calendar. When it
+  came twice just the same it is asked for with its ETag again, and in full once a week.
+- A page over `max_page_bytes` does not replace the last good copy, and is not asked for more often because
+  of that.
+- An answer over 16 MiB, or one that takes more than 5 minutes, is given up and not asked for again in that
+  run. One over 16 MiB is not asked for more often than any other page, and with its ETag when it has one.
+- An HTML page that ends before its `</html>`, from a server that names no length, is asked for a second time;
+  when the page had that tag in the last 7 days it is a failure, and from then on it is asked for no more often
+  than a good page. A list that was cut off looked like one with fewer events.
+- One event page of many (`jsonld_sitemap`, `civicplus_calendar`) that fails for good was asked for three times in
+  every run, because its source counts as read and so never waits. It now waits like a source, 1, 2, 4 ... 24 hours,
+  with one try each time, and `page_unavailable` comes once a week for it. A page that is gone (404, 410) is still
+  looked at in every run. `run --force` asks for the pages that wait too, one try each.
+- `civicplus_calendar`: a maintenance page with status 200 in place of an event's page no longer takes the
+  text and the place out of the entry.
+- An answer that a site packs (gzip, deflate) although towncal asks for plain text is unpacked, also a
+  robots.txt and a sitemap that is a `.gz` file. It was read as noise. **The rules of a packed robots.txt count
+  now**, so a source that was read by mistake can stop with `robots.txt disallows`. One packed in a way that
+  towncal cannot read (br, zstd, also when no header says so) stops the source too, because its rules are not known.
+- `robots_unavailable_ok` works for every source type, not only `ics_feed`, and also for a robots.txt that is
+  no readable text or far too long. The rules of the last robots.txt that could be read count then, if there is one.
+- A computer whose clock was wrong for a while: waiting times, cache copies and held drops dated in the
+  future no longer count.
+- A damaged state file no longer ends every run: what can be read of it is used, and one `state_damaged`
+  line says so; the damaged file is kept as `state.json.damaged`. A damaged file in the cache counts as not
+  there.
+- `run --offline` works for sites without a robots.txt, and no longer counts a page that is not in the
+  cache as a failure of the source, which put off its next real read.
+- The state file is read under the lock, so a run that starts while another ends does not undo its notes.
+- When the CalDAV server stops answering in the middle of a run, towncal stops after three writes in a
+  row and does the rest in the next run; it waited for the timeout of each entry.
+- An older character set named only in the Content-Type header is used (iCalendar and JSON feeds), unless
+  most of the text is good UTF-8.
+- An event over 31 days is left out as before, but no longer counted as unreadable: a museum with a few
+  long exhibitions counted as a broken source. An event that is in the calendar and then becomes longer
+  than that keeps its entries, also with `mirror_delete`; one long date of a series no longer takes the
+  other dates with it.
+- `escribe`: a meeting is marked as cancelled when the town only added a "Notice of Meeting
+  Cancellation" to its documents; the end 23:55, which the system fills in, no longer blocks the evening.
+- `max_feed_bytes` works for `iqm2` and `assabet` as the README says; `iqm2` looked at `max_page_bytes`, which no
+  longer counts there.
+- An answer that turned out to be of no use (a maintenance page, half a feed) is asked for in full the next time. Its ETag
+  was sent before, and a site that then said "not modified" kept the source broken.
+- The password is the first line of `password_file`; further lines were sent as part of it.
+
+### Changed
+
+- Errors of a first run say what to correct: a wrong login, a user without rights, a server that cannot
+  be reached or is no CalDAV server, a missing password file, an unknown time zone.
+- A config that is not valid gives one `config_invalid` line in place of `crashed` (exit code 3 as
+  before). A `--calendar` name that is not in the config is an error; it did nothing and exited with 0.
+- A missing password no longer stops the calendars that are written to a file.
+- A calendar without any source says so (`no_sources`).
+- `towncal discover` asks no address twice.
+- README: the first calendar step by step, a cron line that works, systemd units, and how to notice a
+  site with a wrong time zone.
+
 ## [0.5.0] - 2026-12-25
 
 ### Added

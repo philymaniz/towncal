@@ -8,7 +8,7 @@ reports of CalDAV servers other than Radicale that towncal works (or fails) with
   runs only when the `radicale` package is installed; please run it when you touch the CalDAV code.
 - Keep it to the Python standard library and one module (`towncal.py`). The tool is meant to be
   copied onto a small server and run from cron or a systemd timer.
-- Keep the safety rules (README.md "Safety rules"): no DELETE, writes only to its own items,
+- Keep the safety rules (README.md "Safety rules"): no DELETE (but for `mirror_delete`), writes only to its own items,
   past events frozen, a failed or empty source changes nothing, the change-count limit,
   If-Match / If-None-Match on every write. A change that loosens one of them needs a good reason
   and a test.

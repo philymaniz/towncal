@@ -314,7 +314,7 @@ class Env:
         self.clock.t += advance_h * 3600
         state = es.State(os.path.join(self.tmp.name, "state.json"))
         fetcher = es.Fetcher(os.path.join(self.tmp.name, "cache"), "towncal/test", transport=self.web,
-                             sleep=lambda s: None, clock=self.clock, host_state=state.data["hosts"])
+                             sleep=lambda s: None, clock=self.clock, host_state=state.data["hosts"], force=force)
         self.syslog = Capture()
         log = es.Logger(dry_run, quiet=True, handlers=[self.syslog])
         args = types.SimpleNamespace(dry_run=dry_run, force=force)
@@ -523,6 +523,10 @@ class TestSync(unittest.TestCase):
         self.assertIn("BEGIN:DAYLIGHT\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nTZNAME:EDT\r\n"
                       "DTSTART:20270314T020000\r\nEND:DAYLIGHT", t)
         self.assertIn("TZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nTZNAME:EST\r\nDTSTART:20271107T020000", t)
+
+    def test_vtimezone_is_built_once(self):
+        """Every entry of a calendar carries it, and building it takes most of the time of an entry."""
+        self.assertIs(es.vtimezone("Europe/Paris", 2027, 2028), es.vtimezone("Europe/Paris", 2027, 2028))
 
     def test_vtimezone_other_zones(self):
         v = es.vtimezone("Europe/Berlin", 2027, 2027)

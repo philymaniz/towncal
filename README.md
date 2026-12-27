@@ -7,7 +7,8 @@ Keep the public events of your town, its library and its local organizers in one
 own. towncal reads the event pages those sites already publish, keeps the events you care about
 (festivals, concerts, story times; not board meetings or garbage schedules), merges the same event
 announced by several sites into one entry, and writes the result to a dedicated calendar on your
-CalDAV server. Subscribe to that calendar from your phone and the town's events are simply there.
+CalDAV server, or to an `.ics` file if you have no such server (see "A calendar in a file"). Subscribe
+to that calendar from your phone and the town's events are simply there.
 
 **Sports schedules too.** towncal is just as handy for sports. Most rec league sites (hockey,
 soccer, softball and so on) publish each team's schedule as an iCalendar feed, and so do
@@ -18,9 +19,9 @@ arrives after the game; switch on `mirror_delete` and a game that is removed or 
 not linger (see "Supported sources" and "Mirror calendars").
 
 - One Python file, standard library only (Python 3.11+), POSIX (Linux, BSD, macOS).
-- Tested on: Ubuntu 24.04 with Python 3.12 (unit tests, offline runs) and Radicale 3.9 as the
-  CalDAV server (integration test); the CI runs the unit tests on Python 3.11, 3.13 and 3.14. Other POSIX systems and CalDAV servers should work but have
-  not been tested yet; reports are welcome.
+- Tested on: Ubuntu 24.04 with Python 3.11 to 3.15 and Radicale 3.9 as the CalDAV server (all tests); the
+  CI runs the unit tests on Python 3.11, 3.13 and 3.14. Other POSIX systems and CalDAV servers should work
+  but have not been tested yet; reports are welcome.
 - Run it from cron or a systemd timer, a few times a day.
 - It only adds and updates its own entries. It never deletes anything, unless you switch on the
   opt-in special case `mirror_delete` for a calendar (see "Mirror calendars").
@@ -38,9 +39,12 @@ towncal discover URL      # which source types fit a website? prints config bloc
 1. **Fetch** each source politely: robots.txt is obeyed (also `Crawl-delay`; the one exception is a
    calendar address for which you set `robots_disallow_ok`, see "Google calendars"), one request at a time
    per site with at least `min_delay` seconds (default 3) between them, conditional GET (ETag /
-   Last-Modified) with a local cache, 3 tries on network errors, and a `429` / `503` with
-   `Retry-After` stops that site for at least 10 minutes. A failing source is retried after 1, 2,
-   4 ... 24 hours. The User-Agent says what the client is (`towncal/<version>`; set your own
+   Last-Modified) with a local cache, 3 tries on network errors and `5xx` answers, and a `429` / `503`
+   stops that site for the time in its `Retry-After`, at least 10 minutes (an hour when it names none).
+   A failing source is retried after 1, 2, 4 ... 24 hours, and so is one event page of many that fails, with one
+   try each time (a page that is read less often than once a day: up to its own age limit). `towncal run --force`
+   asks at once, also for each page that waits, with one try; a waiting page that is gone (404) then counts as
+   gone no sooner than without `--force`. The User-Agent says what the client is (`towncal/<version>`; set your own
    contact in `user_agent` if you like).
 2. **Parse** into occurrences, one per day. A multi-day event becomes one entry per day, with that
    day's hours when they are published ("3pm-8pm" both days). A date without a time becomes an
@@ -59,6 +63,7 @@ towncal discover URL      # which source types fit a website? prints config bloc
    renamed event is updated, not duplicated. No alarms are ever added. A JSON-LD event is known by
    its own `url` or `@id`, else by the full page URL; when that only matches a past entry, a
    future date is a new entry (next year's edition on the same page), and the past one stays.
+   A calendar with `file` goes through the same steps, only the last one writes a file.
 
 ## Safety rules
 
@@ -72,17 +77,33 @@ calendars"):
   collection, and only to items that carry its marker property `X-EVENT-SYNC-KEYS`. Entries you
   add to the calendar yourself are left alone.
 - **Past events are frozen**: they are not rewritten.
-- **A failed or empty source changes nothing**: entries that depend on it are held as they are. A
-  source that suddenly returns under 30% of its usual number of items is reported
-  (`source_suspicious`). Set `allow_empty = true` for a source that is often empty. One exception:
+- **A failed or empty source changes nothing**: entries that depend on it are held as they are. An
+  answer that breaks off (shorter than announced, an iCalendar feed that ends inside an entry: `the iCalendar
+  file is cut off`, an HTML page without a named length that had its `</html>` in the last 7 days and lacks it
+  now) is a failure, not a feed with fewer events. Such a page is asked for no more often than a good one; after 7
+  days without the tag it is believed, and `mirror_delete` then deletes what it no longer lists. When one event page of a `jsonld_sitemap` or `civicplus_calendar` source cannot be
+  read now, or a maintenance page came in place of a CivicPlus event, its last good copy is used
+  (`page_unavailable`; while the fault lasts the line comes once a week, but in every run for a page that is gone
+  or a site that asks to wait). A page that is back is read by itself, normally within a day. A source that
+  suddenly returns under 30% of its usual number of items is reported
+  (`source_suspicious`), and so is a sitemap of which 3 or more pages, over 30%, are suddenly gone (404 or 410).
+  The old number stays the one to compare with until the drop has lasted 3 days
+  of good reads, or until `towncal run --force`; then `source_drop_accepted` and the new number counts.
+  Set `allow_empty = true` for a source that is often empty. One exception:
   when a working source of higher priority than every failed source of an entry says *cancelled*
   or *postponed*, only the status of the stored entry changes; the failed source's details stay.
 - **Change-count limits**: more planned writes than `max_changes_per_run` (default 60; the first
   import `max_initial_import`, default 200) means no writes at all and a `too_many_changes`
   warning. After checking why: `towncal run --force`.
 - **If-Match / If-None-Match on every write**: towncal never overwrites a change it has not seen.
+- **A calendar file is replaced in one step**, and only when its content changes: a reader never gets half
+  a file, and after a full disk the old one is still there. A file that towncal did not write, or that is
+  damaged, is left alone with an error line `calendar_file`.
+- **A server that fails in the middle**: what it refused is written by the next run, and nothing is lost or
+  written twice. After three writes in a row without any answer the run stops writing (`caldav_gone`).
 - One run at a time (a lock file in the state directory); the CalDAV password is never printed or
-  logged.
+  logged. A damaged state file stops no run: a warning `state_damaged`, and it starts again; the damaged one is
+  kept as `state.json.damaged`.
 - **Untrusted URLs**: only `http` and `https` URLs are accepted (in the config and when fetching).
   A host that resolves to a loopback, private, link-local or other non-public address is refused,
   also as a redirect target, unless you list it in `allow_private_hosts` (the CalDAV server is a
@@ -91,9 +112,9 @@ calendars"):
   `URL` properties are written only for valid http(s) URLs. The address actually connected to is
   checked too, so a host whose DNS answer changes between the check and the connection is still
   refused (NAT64 addresses `64:ff9b::/96` are judged by their IPv4 part).
-- **Bounded work**: an HTML page over `max_page_bytes` (2 MiB) is not read, HTML is parsed in
-  linear time, an event that spans more than 31 days is skipped (`parse_errors`), and no request
-  starts after `run_deadline_minutes` (45), so a run never holds the lock for hours.
+- **Bounded work**: an HTML page over `max_page_bytes` (2 MiB) and any answer over 16 MiB or longer than
+  5 minutes under way is not read, HTML is parsed in linear time, an event that spans more than 31 days is
+  left out (`too_long`), and no request starts after `run_deadline_minutes` (45), so a run never holds the lock for hours.
 - **Clean text**: control and line-separator characters from a source become spaces in the
   calendar and escapes in the log, so source text cannot add properties or log lines.
 - An entry at a href that is not `<32 hex>.ics` (made by another client or renamed by the server)
@@ -243,6 +264,8 @@ so keep both private.
 | Eventbrite events of a city | `type = "jsonld_page"`, `page_url = "https://www.eventbrite.com/d/<state>--<city>/events/"` (the first page only) |
 | Bank holidays in the United Kingdom | `type = "json_feed"`, `url = "https://www.gov.uk/bank-holidays.json"`, `items = "england-and-wales.events"`, `fields = {title = "title", start = "date"}` |
 | Rocket launches | `type = "json_feed"`, `url = "https://ll.thespacedevs.com/2.3.0/launches/upcoming/?limit=20&mode=list"`, `items = "results"`, `fields = {id = "id", title = "name", start = "net"}` |
+| An agenda on OpenAgenda (towns, theatres and festivals in France and beyond) | `type = "ics_feed"`, `feed_url = "https://openagenda.com/agendas/<number>/events.v2.ics"`; `towncal discover https://openagenda.com/<agenda>` finds the number. The licence of the data (often the French Open Licence) asks you to name the source if you publish the calendar: keep the source lines of the entries. |
+| Student events of a campus on Engage (Campus Labs) | `type = "ics_feed"`, `feed_url = "https://<campus>.campuslabs.com/engage/events.ics"` (a campus can switch it off) |
 | A college team | `type = "ics_feed"`, `feed_url = "https://<team site>/calendar.ashx/calendar.ics"` (sites by Sidearm Sports) |
 
 **Calendars of WordPress sites.** There are many calendar plugins. `towncal discover` recognises the
@@ -250,13 +273,22 @@ two that can be read well:
 
 - *The Events Calendar*: `type = "tribe_events"`.
 - *Events Manager*: `type = "ics_feed"`, `feed_url = "https://<site>/events.ics"`. The site gives at most
-  its next 50 events (its owner can change that). Look at one entry in summer and one in winter: a site
-  whose WordPress is set to a fixed offset such as "UTC+0" instead of a city sends times that are an hour
-  off for half of the year.
+  its next 50 events (its owner can change that). Compare its times
+  with the site: see "Times that are hours off".
 
 The feed of *My Calendar* (`/feed/my-calendar-ics/`) holds only the current month and can show dates
 that the site has taken out of a series, so it is not recommended. For another plugin look for an iCal
 link on the calendar page, or try `towncal discover`.
+
+**Times that are hours off.** Some sites have their calendar software set to "UTC+0", or to another fixed
+offset, instead of the town's time zone. Their feed then gives the wrong time, and so does the calendar.
+Compare one event of a new source with the site's own page, best one in summer and one in winter. If they
+differ, open the feed in a text editor and look for that event's `DTSTART`. The site says 7 pm and the feed
+says `DTSTART:20270710T190000Z` (or `TZID=UTC`): the clock time is right and only its time zone is wrong.
+Set `times_are_local = true` on the `ics_feed` source, and towncal takes every clock time of the feed as a
+time in the calendar's `timezone`. If the clock time in the feed is not the one on the site, the setting does
+not help: an entry that is an hour off for half of the year comes from a fixed offset such as "UTC-5", which
+only the site's owner can correct. Do not set it for a feed that is right.
 
 **Why not the iCal feeds?** CivicPlus and The Events Calendar also offer plain iCal exports, and
 those are fine to subscribe to directly if they give you what you need. towncal reads the richer
@@ -272,46 +304,152 @@ the cache and the default run frequency of a few times a day), and stop if a sit
 
 ## Install
 
+You need Python 3.11 or newer, and a place for the calendar: an account on a CalDAV server
+([Radicale](https://radicale.org/) is a small one that you can run yourself), or just a file (see "A
+calendar in a file").
+
 ```
-pip install .                       # from a checkout; installs the console script towncal
-# or simply copy towncal.py anywhere and run: python3 towncal.py --help
+git clone https://github.com/philymaniz/towncal.git
+cd towncal
+python3 -m venv ~/towncal-venv              # Debian, Ubuntu: apt install python3-venv first
+~/towncal-venv/bin/pip install .            # installs the command ~/towncal-venv/bin/towncal
+export PATH="$HOME/towncal-venv/bin:$PATH"  # so that this shell finds towncal by its name
+
 mkdir -p ~/.config/towncal
 cp towncal.example.toml ~/.config/towncal/towncal.toml
-printf '%s\n' 'the-caldav-password' > ~/.config/towncal/caldav.pass
-chmod 600 ~/.config/towncal/caldav.pass
 ```
 
-Edit the config: put in your CalDAV server and user, the collection, your town's time zone and
-your own sources (the example's towns and example.org / example.com URLs are made up). Then:
+It also works without an installation: copy `towncal.py` anywhere and write `python3 /path/to/towncal.py`
+wherever this text says `towncal`.
+
+With a CalDAV server, put its password into a file that only you can read:
 
 ```
-towncal run --dry-run       # check what it finds; repeat after each filter change
-towncal provision           # create the calendar (a dry run plans against it as empty before)
-towncal run
+(umask 077; printf '%s\n' 'the-caldav-password' > ~/.config/towncal/caldav.pass)
 ```
 
-Cron example (four runs a day, at minute 17 so not on the hour):
+## Your first calendar
+
+1. **Edit `~/.config/towncal/towncal.toml`.** In `[global]`: `caldav_url` and `caldav_user`. In
+   `[[calendar]]`: `name`, `display_name`, `description`, `match_ignore_words` (the town's name), `timezone`, and
+   `collection`, the path of the new calendar on the server (on Radicale `/<user>/<a name>/`). Without a server write `file = "~/mytown.ics"` in place of
+   `collection`, and leave out `caldav_url`, `caldav_user` and `password_file`.
+2. **Delete the example's sources**, every `[[calendar.source]]` block down to the end of the file: their
+   towns and example.org / example.com addresses are made up and only give errors.
+3. **Add your own.** `towncal discover https://www.your-town.example/` looks at a website and prints a block
+   for each source type that fits (the pause between two requests is kept, so this can take a minute).
+   Paste a block at the end of the config, below its `[[calendar]]`. Shorten `id` and `name` now if you
+   like: the `id` must stay the same later, or every event counts as a new one. When `discover` finds
+   nothing, look at "Supported sources".
+4. **Look before writing:**
+
+   ```
+   towncal run --dry-run
+   ```
+
+   Each new event is a line `WOULD ADD`. A line `source ... status=ok items=27 kept=5` says that the site
+   lists 27 events and 5 of them are taken. Few or none kept: they are in the past, or the filters leave
+   them out. The example's `exclude_title` drops meetings, closings, deadlines and the like, so take lines
+   out of it for a calendar of public meetings. Repeat this step after each change.
+5. **Write the calendar:**
+
+   ```
+   towncal provision           # creates it on the server (not needed for a file)
+   towncal run
+   ```
+
+   The last line of a good run is `level=ok summary ... added=5 ... write_errors=0`. A second run says
+   `unchanged=5`. `towncal status` shows the last runs and each source's health.
+6. **Open it on your phone or computer**: add your account of the CalDAV server (address, user, password)
+   in the calendar settings; the new calendar is one of the account's calendars. On Android this needs an
+   app such as DAVx5. For a calendar in a file see "A calendar in a file".
+
+## Run it regularly
+
+A few times a day is enough. With cron (`crontab -e`), at minute 17 and so not on the hour:
 
 ```
-17 6,11,16,21 * * *  towncal run
+17 6,11,16,21 * * *  $HOME/towncal-venv/bin/towncal run >> $HOME/towncal.log 2>&1
+```
+
+The full path is needed because cron does not know your `PATH`. Without the part after `run`, cron mails
+you the output of every run.
+
+Or with a systemd timer of your user. `~/.config/systemd/user/towncal.service`:
+
+```
+[Unit]
+Description=Update the towncal calendars
+
+[Service]
+Type=oneshot
+ExecStart=%h/towncal-venv/bin/towncal run
+```
+
+`~/.config/systemd/user/towncal.timer`:
+
+```
+[Unit]
+Description=Update the towncal calendars a few times a day
+
+[Timer]
+OnCalendar=*-*-* 06,11,16,21:17:00
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```
+systemctl --user daemon-reload
+systemctl --user enable --now towncal.timer
+loginctl enable-linger            # so that it also runs while you are not logged in
+journalctl --user -u towncal      # the output of the runs
 ```
 
 Exit codes: 0 all good (also when another run holds the lock), 1 a source failed (the rest was
-still written) or a safety limit held the writes back, 2 password or CalDAV problem, 3 an
-invalid config or an unexpected error (one `level=crit crashed` line on stderr).
+still written), an entry or the calendar file could not be written, or a safety limit held the writes back,
+2 the CalDAV server, its password or a calendar file that cannot be read, 3 an invalid config or an unexpected error. The reason is in a `level=warn` or `level=crit` line.
+
+## A calendar in a file
+
+Without a CalDAV server, give the calendar a `file` in place of `collection`:
+
+```toml
+[[calendar]]
+name = "mytown"
+display_name = "My Town"
+timezone = "America/Chicago"
+file = "/var/www/html/calendars/mytown.ics"
+```
+
+`towncal run` keeps that file up to date, with the same filters, merging, cancellations, time zones and
+safety rules as on a server, `mirror_delete` included. `caldav_url` and the password are only needed when
+another calendar of the config has a `collection`; a calendar has one of the two, never both.
+
+- **Subscribe to it**: put the file into a folder that your web server serves and add its address in the
+  calendar app ("subscribe", "from URL"). The app looks for changes by itself, often only once a day.
+  Whoever knows the address can read the calendar.
+- **Import it**: most calendar programs can import the file. That is a copy of this moment, later changes
+  do not reach it.
+
+The folder must exist, and towncal must be allowed to write in it: it writes a new file next to the old one
+and then swaps them. The file keeps the rights and the group you give it. Do not edit events in it; to
+start again, delete the file and run towncal. `adopt_feed_uids` does not apply to a file.
 
 ## Configuration
 
 Default path: `$TOWNCAL_CONFIG`, else `$XDG_CONFIG_HOME/towncal/towncal.toml`, i.e.
 `~/.config/towncal/towncal.toml`. Override with `--config FILE`. `towncal.example.toml` is a
-commented example with every setting.
+commented example with the usual settings; the tables below have all of them.
 
 ### `[global]`
 
 | Key | Default | Meaning |
 |---|---|---|
-| `caldav_url` | (required) | Base URL of the CalDAV server, e.g. `http://127.0.0.1:5232` |
-| `caldav_user` | (required) | CalDAV user name |
+| `caldav_url` | (required for a `collection`) | Base URL of the CalDAV server, e.g. `http://127.0.0.1:5232` |
+| `caldav_user` | (required for a `collection`) | CalDAV user name |
 | `password_file` | none | File with the password (first line). Refused if the group or others can read or write it |
 | `password_env` | `TOWNCAL_PASSWORD` | Environment variable with the password, used when there is no `password_file` |
 | `state_dir` | `$XDG_STATE_HOME/towncal` (`~/.local/state/towncal`) | `state.json`, the HTTP cache and the lock file |
@@ -332,7 +470,8 @@ commented example with every setting.
 | Key | Default | Meaning |
 |---|---|---|
 | `name` | (required) | Short name, `[a-z0-9-]`; used by `--calendar` and in the state |
-| `collection` | (required) | Collection path on the server, at least two segments, e.g. `/towncal/mytown-events/` |
+| `collection` | (this or `file`) | Collection path on the server, at least two segments, e.g. `/towncal/mytown-events/` |
+| `file` | (this or `collection`) | A calendar file on this computer: a full path (`~` works) that ends in `.ics`. See "A calendar in a file" |
 | `display_name` | (required) | Calendar name shown in clients |
 | `description`, `color` | empty, `#2E7D32FF` | Set by `provision` |
 | `timezone` | (required) | IANA time zone of the town, e.g. `America/Chicago`, `Europe/Berlin` |
@@ -346,6 +485,7 @@ commented example with every setting.
 | `past_days` | 0 | The last N days are read and kept current too (a score added to a game's title after it was played); older entries stay frozen. 0..3660 |
 | `mirror_delete` | false | **Special case, deletes.** See "Mirror calendars" |
 | `adopt_feed_uids`, `adopt_any_file_name` | false | Taking over an older importer's items, see below |
+| `enabled` | true | false: this calendar is left as it is, `run` and `provision` pass it by |
 
 `[calendar.filters]`: lists of Python regexes. Each source may have the same keys of its own.
 
@@ -360,24 +500,30 @@ commented example with every setting.
 Common keys: `id` (`[a-z0-9-]`, unique in the calendar, part of each item's key; do not change it
 later), `name`, `type`, `priority` (higher wins in a merge), `organizer`, `enabled` (default
 true), `allow_empty` (default false), `max_events` (2000: a source that yields more counts as
-failed), `max_page_bytes` (2 MiB: a longer HTML page is not read), and the filter keys above.
+failed), `max_page_bytes` (2 MiB: a longer HTML page is not read; `iqm2` and `assabet` have
+`max_feed_bytes` instead), `robots_unavailable_ok` (default false: a robots.txt that answers 5xx or not at all, or
+that is no readable text, stops nothing: the rules of its last copy in the cache count, without one there are none;
+some feed hosts serve only the feed paths; a robots.txt that can be read is still obeyed), and the filter keys above.
 
-An event that lasts longer than 31 days (an exhibition, a season) is left out; the log says how many.
+An event that lasts longer than 31 days (an exhibition, a season) is left out; the log says how many. One
+that is in the calendar already and then becomes longer keeps the entries it has, unchanged, as long as its
+source lists it (an info line `too_long_kept`): a new date or a cancellation of it does not reach them until
+it is short enough again.
 
 | Type | Keys |
 |---|---|
 | `civicplus_calendar` | `base_url`, `[calendar.source.categories]` (`CID = "name"`), `months_ahead` (4), `detail_pages` (true), `detail_max_age_hours` (72), `website` |
-| `jsonld_sitemap` | `sitemap_url`, `page_max_age_hours` (12), `skip_lastmod_older_than_days` (400), `use_offers` (false: take the price from `offers`), `use_description` (true), `allowed_hosts` (other hosts whose pages the sitemap may list; default none), `max_pages` (300 per run), `max_events_per_page` (50). Sitemap indexes and `.gz` sitemaps are not read: use the plain `urlset` sitemap |
+| `jsonld_sitemap` | `sitemap_url`, `page_max_age_hours` (12), `skip_lastmod_older_than_days` (400), `use_offers` (false: take the price from `offers`), `use_description` (true), `allowed_hosts` (other hosts whose pages the sitemap may list; default none), `max_pages` (300 per run), `max_events_per_page` (50). Sitemap indexes are not read: use a `urlset` sitemap that lists the pages (it may be a `.gz` file) |
 | `tribe_events` | `base_url`, `times_are_local` (true), `max_pages` (5) |
 | `librarycalendar_json` | `feed_url`, `include_program_types` (empty = all), `venue`, `address` (used when an event names only the branch) |
-| `ics_feed` | `feed_url`, `site_url` (link for events without their own URL), `max_feed_bytes` (5 MiB), `use_description` (true), `keep_alarms` (false: copy up to three relative display alarms such as `TRIGGER:-PT15M`), `keep_uids` (false, see below), `robots_unavailable_ok` (false: a robots.txt that answers 5xx or not at all counts as no rules; some feed hosts serve only the feed paths; a robots.txt that exists is still obeyed), `robots_disallow_ok` (false: true reads the `feed_url` although robots.txt refuses it, see "Google calendars") |
+| `ics_feed` | `feed_url`, `site_url` (link for events without their own URL), `max_feed_bytes` (5 MiB), `use_description` (true), `keep_alarms` (false: copy up to three relative display alarms such as `TRIGGER:-PT15M`), `keep_uids` (false, see below), `times_are_local` (false: true ignores the time zone that the feed gives, see "Times that are hours off"), `robots_disallow_ok` (false: true reads the `feed_url` although robots.txt refuses it, see "Google calendars") |
 | `legistar`, `civicclerk`, `escribe`, `iqm2` | `client` (the town's name in the site's address), `days_ahead` (the calendar's `horizon_days`: ask for fewer days), `use_description` (true), `max_feed_bytes` (5 MiB); `max_pages` (`legistar` 5 pages of 500 meetings, `civicclerk` 20 pages of 15) |
 | `communico`, `localist` | `base_url`, `days_ahead` (60), `use_description` (true), `max_feed_bytes` (5 MiB); `address` (`communico`: the library's address, the feed has none), `max_pages` (`localist`: 20 pages of 100) |
 | `bibliocommons` | `client`, `days_ahead` (30), `max_pages` (20 pages of 50), `use_description` (true), `max_feed_bytes` (5 MiB) |
 | `nps_events` | `park_codes`, `api_key_file` or `api_key_env`, `days_ahead` (30), `max_pages` (20 pages of 50), `use_description` (true), `max_feed_bytes` (5 MiB) |
 | `revize_calendar` | `base_url`, `webspace`, `cms_host` (`cms6.revize.com`), `website` (link for events without their own page), `use_description` (true), `max_feed_bytes` (5 MiB) |
 | `libcal` | `base_url`, `calendar_id` (all), `days_ahead` (60), `max_pages` (20 pages of 48) |
-| `assabet` | `client`, `days_ahead` (60) |
+| `assabet` | `client`, `days_ahead` (60), `max_feed_bytes` (5 MiB) |
 | `recdesk` | `client`, `event_types` (`['P']`), `days_ahead` (60) |
 | `apptegy` | `organization` (a number), `website` (link of the entries), `days_ahead` (120), `times_are_local` (false: the offset the site sends counts; true takes the clock time in the calendar's zone), `max_pages` (20 pages of 20) |
 | `mlb_schedule`, `nhl_schedule` | `team`, `show_scores` (false: true adds the result to the title of a finished game; for games of the last days set the calendar's `past_days`), `days_ahead` (`mlb_schedule`), `max_feed_bytes` (5 MiB) |
@@ -407,12 +553,23 @@ by default; leave it off for a normal town calendar. With it on, an entry that t
 that no source lists any more is **deleted** (conditional DELETE on its current ETag), but only:
 
 - in a run in which every source of the calendar was fetched and read fine: none failed, was
-  skipped by its back-off, is disabled, came back empty, had parse errors or dropped suspiciously,
-  and the run is not `--offline`. Otherwise the deletes wait for a good run (an info line
-  `mirror_delete_held` says why), also when a source stopped at `max_pages` or
-  `max_events_per_page`, because an event behind the limit is not gone;
+  skipped by its back-off, is disabled, came back empty, had parse errors or dropped suspiciously
+  (a big drop is held for 3 days of runs that all show it, or until `run --force`), and the run is not `--offline`. Otherwise the deletes wait for a good run (an info line
+  `mirror_delete_held` says why). They also wait when a source stopped at `max_pages` or
+  `max_events_per_page`, because an event behind the limit is not gone; when one of its pages could not be
+  read (a page that answers 404 or 410 is gone, and so is its event; many at once count as a big drop;
+  the page of a CivicPlus event does not count, the list says what is on);
+  when the state is new or was lost, so that the usual number of items is not known (when the source also
+  lists under 30% of the events that the calendar has of it, that is a big drop); and when the calendar did
+  not take every write of the run (`mirror_delete_held ... runs=N`, a warning in every 4th run in a row:
+  look for the `write_failed` line);
+- not from an iCalendar feed without its last line `END:VCALENDAR` (info line `no_calendar_end`): its events
+  are read, but it may have been cut off between two of them, so nothing is deleted while that lasts (up to 7
+  days longer when the site's answer "not modified" hides that the end is there again);
 - for its own entries (with `X-EVENT-SYNC-KEYS`), never for items another client made;
 - for entries from today on, or within `past_days`; older history is frozen and never deleted;
+- not for the entries of an event that became longer than 31 days (or whose end date has a typing error): its
+  source still lists it, so they stay as they are until it is short enough again or leaves the source;
 - within `max_changes_per_run`, counted together with the writes.
 
 `towncal run --dry-run` lists each delete as `WOULD DELETE ...`; a real run prints `DELETE ...`
@@ -428,6 +585,8 @@ line per calendar ends each run. With `syslog = true` the same lines also go to 
 stdout. Point your monitoring at `level=warn` and `level=crit`.
 
 ## CalDAV servers
+
+No server? See "A calendar in a file".
 
 Used with [Radicale](https://radicale.org/) 3. towncal uses plain CalDAV (PROPFIND, MKCALENDAR,
 PROPPATCH, REPORT calendar-query, PUT with If-Match / If-None-Match), so other servers should work;

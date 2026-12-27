@@ -14,6 +14,7 @@ import unittest
 import urllib.parse
 from unittest import mock
 
+from test_meetings import fetch
 from test_towncal import es
 
 SOON = dt.date.today() + dt.timedelta(days=20)
@@ -73,6 +74,10 @@ class TestDiscover(unittest.TestCase):
                  '</script>', "apptegy", {"organization": 77, "website": "https://s.example/events"}),
                 ('<a href="https://www.meetup.com/Exampleton-Hikers/?eventOrigin=x">m</a>', "ics_feed",
                  {"feed_url": "https://www.meetup.com/Exampleton-Hikers/events/ical/"}),
+                ('<a href="https://exampleton.campuslabs.com/engage/organizations?x=1">Clubs</a><a href="https://www.campuslabs.com/">c</a>',
+                 "ics_feed", {"feed_url": "https://exampleton.campuslabs.com/engage/events.ics"}),
+                ('<iframe src="https://openagenda.com/fr/agendas/1234567/embeds/89/events?lang=fr"></iframe>', "ics_feed",
+                 {"feed_url": "https://openagenda.com/agendas/1234567/events.v2.ics"}),
                 ('<div class="localist-widget">', "localist", {"base_url": "https://s.example"}),
                 ('<a href="https://north.bibliocommons.com/events">e</a><a href="https://gateway.bibliocommons.com/x">x</a>',
                  "bibliocommons", {"client": "north"}),
@@ -82,6 +87,12 @@ class TestDiscover(unittest.TestCase):
                  {"base_url": "https://lib.libcal.com"})):
             found = es.find_sources("https://s.example/events", page, lambda u: None, dt.date.today())
             self.assertEqual(found, [(typ, keys)], page)
+
+    def test_the_page_of_an_openagenda_calendar(self):
+        page = '<script>{\\"image\\":\\"/agendas/1234567\\",\\"next\\":\\"/agendas/7654321\\"}</script>'
+        ics = [("ics_feed", {"feed_url": "https://openagenda.com/agendas/1234567/events.v2.ics"})]
+        self.assertEqual(es.find_sources("https://openagenda.com/fr/exampleton", page, lambda u: None, dt.date.today()), ics)
+        self.assertEqual(es.find_sources("https://town.example/", page, lambda u: None, dt.date.today()), [])    # not its number
 
     def test_municode_meetings_by_the_address_alone(self):
         ics = "https://exampleton-ex.municodemeetings.com/calendar/ical/%2A/calendar.ics"
@@ -122,6 +133,47 @@ class TestDiscover(unittest.TestCase):
         self.assertEqual((rc, src[0]["items"], src[0]["fields"]), (0, "features", {
             "id": "attributes.OBJECTID", "title": "attributes.EVENT_NAME", "start": "attributes.START_DATE"}), text)
         self.assertNotIn("PHONE", text)
+
+    def test_json_with_a_list_for_each_part_of_a_country(self):
+        """The answer of https://www.gov.uk/bank-holidays.json (December 2026), shortened."""
+        def part(name, *days):
+            return {"division": name, "events": [{"title": t, "date": d, "notes": "", "bunting": True} for t, d in days]}
+
+        url = "https://www.gov.uk/bank-holidays.json"
+        body = {"england-and-wales": part("england-and-wales", ("Christmas Day", "2026-12-25"), ("New Year\u2019s Day", "2027-01-01")),
+                "scotland": part("scotland", ("Christmas Day", "2026-12-25"), ("2nd January", "2027-01-04")),
+                "northern-ireland": part("northern-ireland", ("St Patrick\u2019s Day", "2027-03-17"))}
+        found = es.guess_json(url, body)
+        self.assertEqual(found, [("json_feed", {"url": url, "items": k + ".events", "fields": {"title": "title", "start": "date"}})
+                                 for k in body])
+        for (typ, keys), want in zip(found, (["2026-12-25 Christmas Day", "2027-01-01 New Year\u2019s Day"],
+                                             ["2026-12-25 Christmas Day", "2027-01-04 2nd January"],
+                                             ["2027-03-17 St Patrick\u2019s Day"])):
+            occs, ctx, _c = fetch({"type": typ, **keys}, [("bank-holidays", body)])
+            self.assertEqual(["%s %s" % (o.day, o.title) for o in occs], want)
+            self.assertEqual(ctx.parse_errors, 0)
+        soon = {k: part(k, ("Fair in " + k, str(SOON))) for k in body}
+        rc, src, text, calls = discover(url, {url: soon})
+        self.assertEqual((rc, [x["id"] for x in src], [x["name"] for x in src]), (
+            0, ["gov-uk-england-and-wales-json", "gov-uk-scotland-json", "gov-uk-northern-ireland-json"],
+            ["www.gov.uk england-and-wales", "www.gov.uk scotland", "www.gov.uk northern-ireland"]), text)
+        self.assertEqual([x for x in ("england-and-wales", "scotland", "northern-ireland") if "Fair in " + x not in text], [])
+        self.assertEqual(calls, [url], "one look is enough for three lists")
+
+    def test_where_the_list_can_be(self):
+        ev = {"name": "Fair", "start_date": STAMP}
+        for body, items, title in (
+                ([ev], None, "name"), ({"data": {"result": {"rows": [ev]}}}, "data.result.rows", "name"),
+                ({"data": [{"events": [ev]}]}, "data.0.events", "name"), ({"meta": {"links": [{"rel": "next"}]}, "rows": [ev]}, "rows", "name"),
+                ({"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": None, "properties": ev}]}, "features",
+                 "properties.name")):
+            rc, src, text, _c = discover("https://d.example/e.json", {"https://d.example/e.json": body})
+            self.assertEqual((rc, [(x.get("items"), x["fields"]["title"]) for x in src]), (0, [(items, title)]), text)
+        # an event's own lists are no lists of events, and neither is one that lies too deep
+        rows = [dict(ev, sessions=[ev]), dict(ev, sessions=[ev])]
+        self.assertEqual([k.get("items") for _t, k in es.guess_json("u", {"rows": rows})], ["rows"])
+        self.assertEqual(es.guess_json("u", {"a": {"b": {"c": {"d": {"e": [ev]}}}}}), [])
+        self.assertEqual(es.guess_json("u", {"a.b": {"c": [ev]}, "": [ev]}), [])
 
     def test_rss(self):
         item = "<item><title>%s</title><guid>%d</guid><pubDate>%s</pubDate></item>"

@@ -6,8 +6,9 @@
 Reads public event sources (town, library, community and university calendars, public meetings,
 sports schedules, plain iCalendar feeds; the README lists the source types), keeps the events that
 pass the configured filters, merges the same event published by several sources into one entry and
-writes it to a dedicated calendar over CalDAV (PUT with If-Match / If-None-Match). One config can
-hold several calendars (towns), each with its own collection, sources, filters and state.
+writes it to a dedicated calendar over CalDAV (PUT with If-Match / If-None-Match) or into an .ics
+file. One config can hold several calendars (towns), each with its own collection or file, sources,
+filters and state.
 
 Usage:    towncal [--config FILE] run [--dry-run] [--calendar NAME] [--force] [--offline]
           towncal [--config FILE] provision [--dry-run] [--calendar NAME]
@@ -16,14 +17,17 @@ Usage:    towncal [--config FILE] run [--dry-run] [--calendar NAME] [--force] [-
 Commands: run          fetch the sources, plan, write the changes (adds and updates only; deletes
                        only in a calendar with mirror_delete = true, see "Safety rules")
           provision    create the calendar collection (MKCALENDAR) or correct its name,
-                       description, colour (PROPPATCH); never deletes anything
+                       description, colour (PROPPATCH); never deletes anything; a calendar in a
+                       file does not need it
           status       print the saved state: last attempt/success, per-source health, last counts
           discover     look at a website, try the source types that fit and print config blocks to
                        paste; needs no config and writes nothing
-Options:  --dry-run    fetch and plan, print what would change; no CalDAV writes, no source-health
+Options:  --dry-run    fetch and plan, print what would change; no calendar writes, no source-health
                        update, no syslog lines (the HTTP cache is still used and refreshed)
-          --offline    use only cached source responses (no network requests to the sources)
-          --force      ignore source back-off and the change-count safety limit (after checking why)
+          --offline    use only cached source responses (no network requests to the sources, no
+                       source-health update)
+          --force      ignore the back-off of a source and of its pages, and the change-count safety limit
+                       (after checking why)
           --calendar   only this calendar (name from the config)
           --config     default $TOWNCAL_CONFIG, else ~/.config/towncal/towncal.toml
 
@@ -38,6 +42,8 @@ Safety rules built in:
   calendar deletes;
 - writes only to <collection>/<32 hex>.ics inside the configured collection, and only to items that
   carry X-EVENT-SYNC-KEYS (made by this tool);
+- a calendar with file = "/path/town.ics" goes through the same rules; the file is replaced in one
+  step and only when its content changes, and a file that towncal did not write is left alone;
 - past events are frozen (not rewritten); past_days = N keeps the last N days current as well
   (scores added to a game's title after it was played);
 - a source that suddenly returns nothing, or fails, changes nothing in the calendar;
@@ -63,6 +69,7 @@ import ipaddress
 import json
 import logging
 import logging.handlers
+import math
 import os
 import re
 import socket
@@ -75,12 +82,15 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import xml.parsers.expat
+import zlib
 from zoneinfo import ZoneInfo
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 PROJECT_URL = "https://github.com/philymaniz/towncal"  # goes into the User-Agent
 DEFAULT_USER_AGENT = "towncal/%s" % VERSION + (" (+%s)" % PROJECT_URL if PROJECT_URL else "")
 # Kept from the tool towncal grew out of, so that calendars written by it stay recognised:
+DROP_HOLD_S = 3 * 86400          # a big drop of a source is held this long before it is believed
+BACKOFF_MAX_H = 24               # the longest wait after failures of a source
 UID_DOMAIN = "event-sync"            # UIDs are <32 hex>@event-sync
 KEYS_PROP = "X-EVENT-SYNC-KEYS"      # marker property: only items carrying it are ever rewritten
 HASH_PROP = "X-EVENT-SYNC-HASH"
@@ -92,11 +102,16 @@ LOCK_NAME = "towncal.lock"
 # errors
 class FetchError(Exception):
     """A source request failed (network, HTTP status, robots.txt, back-off); status = the HTTP status
-    when the server answered with one."""
+    when the server answered with one; size: of an answer that is too long to be read (at least);
+    headers: of that answer; told: the log has said so about this answer in the last days."""
 
-    def __init__(self, msg, status=None):
+    def __init__(self, msg, status=None, size=0, headers=None):
         super().__init__(msg)
-        self.status = status
+        self.status, self.size, self.headers, self.told = status, size, headers or {}, False
+
+
+class DamagedAnswer(FetchError):
+    """A packed answer that ends too early or whose check sum is wrong."""
 
 
 class SourceError(Exception):
@@ -105,6 +120,10 @@ class SourceError(Exception):
 
 class DavError(Exception):
     """CalDAV server unreachable or returned an unexpected status."""
+
+
+class DavUnreachable(DavError):
+    """No answer from the CalDAV server."""
 
 
 class DavAuthError(DavError):
@@ -121,6 +140,7 @@ BAD_JSON = (ValueError, RecursionError)         # not JSON, or nested deeper tha
 # The character set an XML declaration names; only the one-byte sets that old feeds really use.
 _XML_CHARSET = re.compile(rb"""\s*<\?xml\s[^>]{0,200}?\sencoding\s*=\s*["'](iso-8859-\d\d?|windows-125\d|koi8-[ru])["']""",
                           re.IGNORECASE)
+_HEADER_CHARSET = re.compile(r"""charset\s*=\s*["']?(iso-8859-\d\d?|windows-125\d|koi8-[ru])\b""", re.IGNORECASE)
 
 
 def decode_body(body):
@@ -137,6 +157,92 @@ def decode_body(body):
         return body.decode("windows-1252" if name == "iso-8859-1" else name, "replace")
     except LookupError:                     # a number without a character set, such as iso-8859-12
         return body.decode("utf-8", "replace")
+
+
+def to_utf8(body, content_type):
+    """The body in UTF-8 when only the Content-Type header says which older character set it has (an iCal
+    or JSON feed cannot say it itself); else the body as it is, for decode_body. A body with more good
+    UTF-8 letters than bad bytes is a damaged UTF-8 text behind a header that is a server's default."""
+    m = _HEADER_CHARSET.search(content_type or "")
+    if not m or body[:2] in (b"\xff\xfe", b"\xfe\xff") or _XML_CHARSET.match(body):
+        return body
+    text = body.decode("utf-8", "replace")
+    bad = text.count("\ufffd")
+    if not bad or bad <= sum(c > "\x7f" for c in text) - bad:
+        return body
+    name = m.group(1).lower()
+    try:
+        return body.decode("windows-1252" if name == "iso-8859-1" else name, "replace").encode()
+    except LookupError:
+        return body
+
+
+_TEXT_START = re.compile(rb"(?:\xef\xbb\xbf)?[ \t\r\n]*[\t\r\n -~]{8}")
+_CONTROL = re.compile(rb"[\x00-\x08\x0b\x0e-\x1a\x1c-\x1f]")
+
+
+def is_noise(body):
+    """Bytes that are no text in any character set: packed, and no header says so."""
+    return not is_text(body) and bool(_CONTROL.search(body, 0, 1024))
+
+
+def is_text(body):
+    """Is this plain text, in whatever character set, and not packed data? It is UTF-8, has the mark of
+    UTF-16, or begins with eight ASCII characters (each format that towncal reads does) and has no control
+    characters near its start."""
+    with contextlib.suppress(UnicodeDecodeError):
+        body.decode("utf-8")
+        return True
+    return body[:2] in (b"\xff\xfe", b"\xfe\xff") or bool(_TEXT_START.match(body)) and not _CONTROL.search(body, 0, 1024)
+
+
+def unpack(body, coding, status=200):
+    """The body of an answer that the site packed (gzip, deflate) although towncal asks for plain text; coding:
+    its Content-Encoding header, which is not believed when the body is plain text all the same."""
+    if body[:2] == b"\x1f\x8b":                  # no text begins like this: also a file.ics.gz
+        try:
+            return inflate(body, 31, status)
+        except zlib.error as e:
+            raise DamagedAnswer("network: the packed answer is damaged (%s)" % e) from None
+    m = re.search(r"(?i)\b(deflate|br|zstd|compress)\b", coding or "")
+    if not m or is_text(body):
+        return body
+    if m.group(1).lower() == "deflate":
+        for wbits in (15, -15):                  # with the zlib header, and without it as some servers send it
+            with contextlib.suppress(zlib.error):
+                return inflate(body, wbits, status)
+    raise FetchError("the answer is packed (%s), which was not asked for" % m.group(1).lower(), status)
+
+
+def inflate(body, wbits, status):
+    """Unpack zlib data (several gzip parts in a row are one text), at most ANSWER_MAX_BYTES of it and at most
+    GZIP_PARTS_MAX parts. It goes in by pieces: zlib copies all that is left behind the end of a part."""
+    out, size, pos, view = [], 0, 0, memoryview(body)
+    for _part in range(GZIP_PARTS_MAX):
+        d = zlib.decompressobj(wbits)
+        while not d.eof and pos < len(body):
+            piece = view[pos:pos + 65536]
+            out.append(d.decompress(piece, ANSWER_MAX_BYTES + 1 - size))
+            size += len(out[-1])
+            if size > ANSWER_MAX_BYTES:
+                raise answer_too_long(status, size)
+            pos += len(piece) - len(d.unused_data)
+        if not d.eof:
+            raise DamagedAnswer("network: the packed answer ended too early")
+        if wbits != 31 or body[pos:pos + 2] != b"\x1f\x8b":
+            return b"".join(out)
+    raise FetchError("the answer is packed in more than %d parts" % GZIP_PARTS_MAX, status)
+
+
+_HTML_START = re.compile(rb"(?i)<!doctype\s+html|<html[\s>]")
+
+
+def html_cut(headers, body):
+    """True when an HTML page lacks its </html> and the answer had neither a length nor chunks: then nothing
+    else tells a page whose connection broke off from a whole one. Some sites never write that tag."""
+    return not (headers.get("content-length") or "").strip().isdecimal() \
+        and "chunked" not in (headers.get("transfer-encoding") or "").lower() \
+        and bool(_HTML_START.search(body, 0, 2000)) and b"</html" not in body.lower()
 
 
 def now_utc():
@@ -328,13 +434,26 @@ MAX_SPAN_DAYS = 31
 MAX_HTML_BYTES = 2 * 1024 * 1024          # per HTML page (max_page_bytes per source)
 
 
-def span_days(d1, d2):
-    """Number of days from d1 to d2 inclusive (1 when d2 is before d1); ValueError over MAX_SPAN_DAYS,
+class TooLong(ValueError):
+    """An event over MAX_SPAN_DAYS: read well, but left out. key: the event's key without a day number."""
+
+    def __init__(self, days, key):
+        super().__init__("event spans %d days (more than %d): skipped" % (days, MAX_SPAN_DAYS))
+        self.key = key
+
+
+def span_days(d1, d2, key):
+    """Number of days from d1 to d2 inclusive (1 when d2 is before d1); TooLong over MAX_SPAN_DAYS,
     so a feed cannot make the run expand years of days."""
     n = max((d2 - d1).days, 0) + 1
     if n > MAX_SPAN_DAYS:
-        raise ValueError("event spans %d days (more than %d): skipped" % (n, MAX_SPAN_DAYS))
+        raise TooLong(n, key)
     return n
+
+
+def event_key(key):
+    """The key of an event from the key of one of its days ("s:42#3" -> "s:42")."""
+    return re.sub(r"#\d+$", "", key)
 
 
 def split_days(src, key, title, start, end, tz, text_for_hours="", **fields):
@@ -354,7 +473,7 @@ def split_days(src, key, title, start, end, tz, text_for_hours="", **fields):
     if not end or end.date() == start.date() or (end - start) <= dt.timedelta(hours=24) and \
             end.time() <= dt.time(6, 0):
         return [mk(key, start.date(), start, end)]
-    days = span_days(start.date(), end.date())
+    days = span_days(start.date(), end.date(), key)
     ranges = find_time_ranges(text_for_hours)
     out = []
     for i in range(days):
@@ -544,24 +663,63 @@ class CheckedRedirect(urllib.request.HTTPRedirectHandler):
 
 
 API_KEY_HEADER = "X-Api-Key"              # sent to the asked host only, never to a redirect target
+ANSWER_MAX_BYTES = 16 * 1024 * 1024
+GZIP_PARTS_MAX = 1000                     # 16 MiB of text by the tool that makes the smallest parts (bgzip) are 260
+KNOWN_CUT_S = 7 * 86400                   # a feed that never has its end is read in full once in this time
+ANSWER_MAX_S = 300                        # the timeout is per read: a site that drips would hold the run
+OTHER_PAGE_S = 12 * 3600                  # a page that came in place of the wanted one is asked for again after this
+
+
+def page_wait(fails, max_age):
+    """Seconds until a page of many that could not be read in so many runs in a row is asked for again: 1, 2, 4
+    ... 24 hours as for a source, and up to max_age for a page that is read less often than that. So it never
+    waits much longer than the fault has lasted. Five minutes less, for a run that starts on the hour."""
+    return min(2 ** min(fails - 1, 20) * 3600, max(max_age, BACKOFF_MAX_H * 3600)) - 300
+
+
+def answer_too_long(status, size, headers=None, url="", limit=0):
+    """The FetchError for an answer over ANSWER_MAX_BYTES (size: what is known of it) or over a limit of
+    the source."""
+    if size > ANSWER_MAX_BYTES or not limit:
+        return FetchError("answer over %d MiB" % (ANSWER_MAX_BYTES >> 20), status, size, headers)
+    return FetchError("page too large: %d bytes > %d (max_page_bytes, of a feed max_feed_bytes) for %s" % (
+        size, limit, url[:200]), status, size, headers)
+
+
+def read_answer(r):
+    """The whole body of an open HTTP answer. FetchError when the connection ends before the length that
+    the server named (http.client says nothing then, and half a calendar looks like one with fewer
+    events; html_cut is for a page without a length), when it is over ANSWER_MAX_BYTES or takes longer than ANSWER_MAX_S."""
+    parts, size, end = [], 0, time.monotonic() + ANSWER_MAX_S
+    named = "" if r.chunked else r.headers.get("Content-Length") or ""
+    headers = {k.lower(): v for k, v in r.headers.items()}
+    if named.isdecimal() and int(named) > ANSWER_MAX_BYTES:        # not one byte of it is needed
+        raise answer_too_long(r.status, int(named), headers)
+    while part := r.read1(65536):
+        parts.append(part)
+        size += len(part)
+        if size > ANSWER_MAX_BYTES:      # with a status: asking again would give the same
+            raise answer_too_long(r.status, size, headers)
+        if time.monotonic() > end:
+            raise FetchError("answer not finished after %d s" % ANSWER_MAX_S, r.status)
+    if named.isdecimal() and size < int(named) and r.status != 204:
+        raise FetchError("network: the answer ended after %d of %s bytes" % (size, named))
+    return b"".join(parts)
 
 
 def urllib_transport(url, headers, timeout, opener=None, data=None):
-    """Default HTTP transport, GET or (with data) POST: returns (status, lower-case headers, body up
-    to 16 MiB)."""
+    """Default HTTP transport, GET or (with data) POST: returns (status, lower-case headers, body)."""
     req = urllib.request.Request(url, data=data,
                                  headers={k: v for k, v in headers.items() if k != API_KEY_HEADER})
     if API_KEY_HEADER in headers:
         req.add_unredirected_header(API_KEY_HEADER, headers[API_KEY_HEADER])
     try:
         with (opener or urllib.request.build_opener()).open(req, timeout=timeout) as r:
-            return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read(16 * 1024 * 1024)
+            return r.status, {k.lower(): v for k, v in r.headers.items()}, read_answer(r)
     except urllib.error.HTTPError as e:
         body = b""
-        try:
+        with contextlib.suppress(Exception), e:
             body = e.read(65536)
-        except Exception:
-            pass
         return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, body
     except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError,
             http.client.HTTPException) as e:
@@ -571,12 +729,13 @@ def urllib_transport(url, headers, timeout, opener=None, data=None):
 class Fetcher:
     def __init__(self, cache_dir, user_agent, timeout=30, min_delay=2.0, offline=False,
                  transport=None, sleep=time.sleep, clock=time.time, host_state=None, resolver=None,
-                 allow_private=(), deadline=None):
+                 allow_private=(), deadline=None, force=False):
         """Set up the cache directory, politeness delay, robots cache and clock/transport hooks.
         Only http/https URLs are fetched; with a resolver (the default with the real transport) a
         host that resolves to a non-public address is refused unless it is in allow_private, and
         so is every redirect target; the real transport also checks the address it actually
-        connected to (DNS rebinding). deadline: epoch seconds after which no request starts."""
+        connected to (DNS rebinding). deadline: epoch seconds after which no request starts. force: a page
+        that waits since an earlier run (back_off in get) is asked for all the same, once."""
         self.cache_dir = cache_dir
         self.ua = user_agent
         self.timeout = timeout
@@ -595,9 +754,14 @@ class Fetcher:
         self.transport = transport
         self.sleep = sleep
         self.clock = clock
+        self.forced_at = clock() if force else 0
         self.hosts = host_state if host_state is not None else {}   # persisted: blocked_until
         self.robots = {}
         self.last = {}
+        self.robots_unavailable_ok = False   # the source's option of that name, set before each source
+        self.cut_hosts = set()               # hosts that sent a page twice without its </html> in this run
+        self.min_age = 0                     # a copy up to this many seconds old is always good enough
+        self.used = []                       # (cache key, True: received in full, False: "not modified") (forget)
         self.stats = {"requests": 0, "not_modified": 0, "cache_hits": 0}
         os.makedirs(cache_dir, exist_ok=True)
 
@@ -613,9 +777,12 @@ class Fetcher:
             with open(mp) as f:
                 meta = json.load(f)
             with open(bp, "rb") as f:
-                return meta, f.read()
-        except (OSError, ValueError):
+                body = f.read()
+        except (OSError, *BAD_JSON):
             return None, None
+        if not isinstance(meta, dict) or not all(isinstance(meta.get(k, 0), (int, float)) for k in ("fetched", "again", "size", "said", "cut", "fails")):
+            return None, None                # damaged: as if it were not there
+        return meta, body
 
     def _save(self, url, meta, body):
         """Write a cached response atomically (tmp file, then rename)."""
@@ -625,6 +792,12 @@ class Fetcher:
             with open(tmp, mode) as f:
                 f.write(data)
             os.replace(tmp, p)
+
+    def _drop(self, ck):
+        """Remove the notes beside a copy in the cache (_refuse), not the copy."""
+        for p in self._paths(ck + "\nbig") + self._paths(ck + "\nfail"):
+            with contextlib.suppress(OSError):
+                os.remove(p)
 
     def _wait(self, host, delay):
         """Sleep so that requests to one host are at least delay seconds apart."""
@@ -640,7 +813,9 @@ class Fetcher:
 
     def _robots(self, url, unavailable_ok=False):
         """The Robots rules of the host (fetched once, cached); a 4xx (not 429) allows everything, any
-        other failure stops the fetch, unless unavailable_ok (5xx or no answer = no rules)."""
+        other failure stops the fetch, unless unavailable_ok (5xx, no answer, or one that is no text or far too
+        long: the rules of the last copy in the cache count, without one there are none). Rules that cannot be
+        read are never taken for "no rules" without that option."""
         p = urllib.parse.urlsplit(url)
         host = p.netloc.lower()
         ck = (host, bool(unavailable_ok))
@@ -648,16 +823,22 @@ class Fetcher:
             return self.robots[ck]
         rurl = "%s://%s/robots.txt" % (p.scheme, p.netloc)
         try:
+            seen = len(self.used)
             body = self._get(rurl, max_age=86400, host=host, delay=self.min_delay, soft=unavailable_ok)
+            del self.used[seen:]             # it is no answer of the source
+            if is_noise(body):               # a copy from before _get refused it
+                raise FetchError("the answer is no text", 200)
             text = body.decode("utf-8", "replace")
         except FetchError as e:
             # RFC 9309: a 4xx answer means no rules; 429 and 5xx or no answer stop the fetch
             if e.status and 400 <= e.status < 500 and e.status != 429:
                 text = ""
-            elif unavailable_ok and (e.status is None or e.status >= 500):
-                text = ""                # source option robots_unavailable_ok
+            elif unavailable_ok and (e.status is None or e.status >= 500 or e.status < 300):
+                text = self.last_copy(rurl) or ""        # source option robots_unavailable_ok
             else:
-                raise FetchError("robots.txt of %s unavailable (%s): not fetching" % (host, e))
+                raise FetchError("robots.txt of %s unavailable (%s): not fetching%s" % (
+                    host, e, "" if e.status is None or e.status >= 300 else
+                    " (robots_unavailable_ok = true in the source reads it without those rules)"))
         self.robots[ck] = Robots(text, self.ua)
         return self.robots[ck]
 
@@ -678,29 +859,65 @@ class Fetcher:
             raise FetchError("refusing %s: resolves to a non-public address (%s); allow_private_hosts "
                              "in [global] permits it" % (host, ", ".join(bad[:3])))
 
-    def get(self, url, max_age=0, stale_before=None, max_bytes=None, robots_unavailable_ok=False,
-            data=None, api_key="", robots_disallow_ok=False):
+    def get(self, url, max_age=0, stale_before=None, max_bytes=None, data=None, api_key="",
+            robots_disallow_ok=False, wanted=None, back_off=False):
         """Body of URL as text. max_age: seconds a cached copy is used without asking the server;
         stale_before: epoch seconds, a cached copy fetched before it is not fresh (sitemap lastmod);
-        max_bytes: FetchError for a longer body (HTML pages); robots_unavailable_ok: a robots.txt
-        that cannot be read (5xx, no answer) counts as no rules (calendar subscription feeds on
-        hosts that answer only the feed paths); a robots.txt that is there is still obeyed;
+        max_bytes: FetchError for a longer body, which is not kept either;
         data: a JSON text to POST (some calendars answer only a POST; cached by URL and data);
         api_key: sent as X-Api-Key header, never logged and never part of the cache;
         robots_disallow_ok: a Disallow for this one address is not applied (the user wrote the address
-        and asked for it); robots.txt is read all the same and its Crawl-delay kept."""
+        and asked for it); robots.txt is read all the same and its Crawl-delay kept;
+        wanted(text): False for an answer that is another page than the wanted one (a maintenance page with
+        status 200): FetchError, and the copy in the cache stays;
+        back_off: for one page of many, whose failure does not make the source back off: it does so itself."""
         if self.deadline and self.clock() > self.deadline:
             raise FetchError("run deadline reached (run_deadline_minutes): %s not fetched" % url[:200])
         self.check_url(url, resolve=not self.offline)
         host = urllib.parse.urlsplit(url).netloc.lower()
-        rp = self._robots(url, robots_unavailable_ok)
-        if not robots_disallow_ok and not rp.allowed(url):
-            raise FetchError("robots.txt disallows %s" % url)
-        delay = max(self.min_delay, rp.delay)
-        body = self._get(url, max_age, host, delay, stale_before=stale_before, data=data, api_key=api_key)
-        if max_bytes and len(body) > max_bytes:
-            raise FetchError("page too large: %d bytes > %d (max_page_bytes) for %s" % (len(body), max_bytes, url[:200]))
+        delay = self.min_delay
+        if not self.offline:             # offline nothing is asked of the site, there is only our own copy
+            rp = self._robots(url, self.robots_unavailable_ok)
+            if not robots_disallow_ok and not rp.allowed(url):
+                raise FetchError("robots.txt disallows %s" % url)
+            delay = max(delay, rp.delay)
+        body = self._get(url, max_age, host, delay, stale_before=stale_before, data=data, api_key=api_key,
+                         max_bytes=max_bytes, wanted=wanted, is_page=True, back_off=back_off)
+        if max_bytes and len(body) > max_bytes:      # a copy from the cache: the limit may be a new one
+            if self.offline:             # nothing was asked, nothing is noted
+                raise answer_too_long(None, len(body), url=url, limit=max_bytes)
+            ck = url if data is None else url + "\n" + data
+            old, copy = self._load(ck + "\nbig")[0], self._load(ck)[0] or {}
+            self._refuse(ck, answer_too_long(None, len(body), url=url, limit=max_bytes),
+                         old if old and old.get("size") == len(body) else None,
+                         fetched=copy.get("fetched", 0), size=len(body))      # as old as the copy: it changes no request
         return decode_body(body)
+
+    def last_copy(self, url, max_bytes=None):
+        """The text of the last good answer of a URL, however old, or None (also when it is over
+        max_bytes). For one page of many that cannot be read now, so that its events do not lose what it
+        says."""
+        _meta, body = self._load(url)
+        return None if body is None or max_bytes and len(body) > max_bytes else decode_body(body)
+
+    def forget(self, but_known=False):
+        """The answers received since self.used was cleared could not be used: the next request for them
+        asks for the whole page again, not whether it has changed (a copy that was cut off keeps the ETag
+        of the whole one, and the server would say "not modified" for ever). A page that has not changed was
+        good before, so it is left alone, unless nothing else was received: then the bad copy is one of those.
+        but_known: not an answer that came again just the same after it was forgotten (_get notes that as
+        "again"): it was not cut off by accident, the site has it so. After KNOWN_CUT_S it is asked for in
+        full once more, for a site that cut it in the same place twice."""
+        received = [ck for ck, whole in self.used if whole] or [ck for ck, _whole in self.used]
+        for ck in received:
+            meta, body = self._load(ck)
+            if but_known and meta and 0 <= self.clock() - meta.get("again", 0) < KNOWN_CUT_S:
+                return                       # still in self.used: the source may turn out to be of no use
+            if meta is not None:             # with min_age nothing is asked for twice, whatever it is
+                self._save(ck, dict(meta, fetched=meta.get("fetched", 0) if self.min_age else 0, etag="", last_modified="",
+                                    forgotten=hashlib.sha1(body).hexdigest()), body)
+                self._drop(ck)               # older than this answer: beside a copy without a date they would count again
+        self.used.clear()
 
     def prune(self, days):
         """Remove cache entries not refreshed for days (meta file age; bodies without meta by their own
@@ -729,25 +946,80 @@ class Fetcher:
                 continue
         return n
 
-    def _get(self, url, max_age, host, delay, stale_before=None, soft=False, data=None, api_key=""):
+    def _refuse(self, ck, error, old, beside="\nbig", **about):
+        """Note beside the copy in the cache that the answer of a page could not be taken, then raise error.
+        about: when it came (fetched) and one reason: size (too long; with its etag), other (another page), cut
+        (how many times in a row it came without its </html>) or why (a text); none: as in old, the note from
+        before when that was so already. The log says it once, and again after KNOWN_CUT_S while it lasts
+        (error.told). beside: which note, "\\nfail" is the one of a page that did not come at all (why, and
+        fails: in how many runs in a row)."""
+        now, said = self.clock(), (old or {}).get("said", 0)
+        error.told = bool(old) and 0 <= now - said < KNOWN_CUT_S
+        note = dict(about or old, said=said if error.told else now)
+        if note != old:
+            self._save(ck + beside, note, b"")
+        raise error
+
+    def _get(self, url, max_age, host, delay, stale_before=None, soft=False, data=None, api_key="",
+             max_bytes=None, wanted=None, is_page=False, back_off=False):
         """Polite GET (POST with data): cache, conditional request, per-host delay, Retry-After; offline
         only the cache. A failed request is retried (up to 3 tries); there is no fallback to a stale
-        copy. soft: one try, and a 429/503 does not block the host (an optional robots.txt)."""
+        copy. soft: one try, and a 429/503 does not block the host (an optional robots.txt). An answer over
+        max_bytes or ANSWER_MAX_BYTES, or one that is not the wanted page, is an error and does not take the
+        place of the copy in the cache; its size and ETag are kept beside it, so that it is not asked for
+        more often, or in full, while it stays that long. is_page: an answer of a source, not a robots.txt:
+        what makes it unreadable is noted in the same way, and an HTML page that seems to be cut off (html_cut)
+        is asked for a second time once. While the copy had its </html> in the last KNOWN_CUT_S the cut page is
+        refused, noted, and asked for no more often than a good one. After that, or without such a copy, it is
+        taken when it came like that twice in this run, or three times in a row before it. back_off: a page that
+        could not be had in this run is noted too, and asked for once, not three times, after page_wait. Not one that
+        is gone (404, 410), which can end in a delete, so its return must be seen at once; nor a request to wait.
+        A forced run asks before that time is over, once: a failure does not make the wait longer then, and
+        "gone" is not believed before the time at which it would have been seen without force."""
         ck = url if data is None else url + "\n" + data         # cache key: a POST answer per body
         meta, body = self._load(ck)
         now = self.clock()
-        if meta and body is not None:
-            fresh = max_age and now - meta.get("fetched", 0) < max_age
-            if fresh and not (stale_before and meta.get("fetched", 0) < stale_before):
-                self.stats["cache_hits"] += 1
-                return body
+        max_age = max(max_age, self.min_age)
+
+        def fresh(entry, age):
+            """The entry is younger than age (one from the future is not: the clock was wrong)."""
+            t = entry.get("fetched", 0)
+            return 0 <= now - t < age and not (stale_before and t < stale_before)
+
+        if meta and body is not None and fresh(meta, max_age):
+            self.stats["cache_hits"] += 1
+            return body
         if self.offline:
             if body is not None:
                 self.stats["cache_hits"] += 1
                 return body
             raise FetchError("offline and not cached: %s" % url)
+        limit = min(max_bytes or ANSWER_MAX_BYTES, ANSWER_MAX_BYTES)
+        too_long = functools.partial(answer_too_long, 200, url=url, limit=limit)
+        # the last answer that could not be taken, when that still holds and nothing better came since
+        big = self._load(ck + "\nbig")[0]
+        failed = self._load(ck + "\nfail")[0] if back_off else None
+        if failed and failed.get("fetched", 0) <= max((e or {}).get("fetched", 0) for e in (meta, big)):
+            failed = None                    # an answer came since
+        # ">=": the note of get about a copy over the limit is as old as the copy
+        if big and not ((big.get("size", 0) > limit or big.get("other") and wanted or big.get("why") or
+                         big.get("cut") and not self.min_age) and
+                        big.get("fetched", 0) >= (meta or {}).get("fetched", 0)):
+            big = None
+        if big and fresh(big, min(max_age, OTHER_PAGE_S) if big.get("other") else max_age):
+            self.stats["cache_hits"] += 1
+            self._refuse(ck, FetchError(NOT_WANTED % url[:200], 200) if big.get("other") else
+                         FetchError(CUT_OFF % url[:200]) if big.get("cut") else
+                         FetchError(str(big["why"]), 200) if big.get("why") else too_long(big["size"]), big)
+        wait = page_wait(failed.get("fails", 1), max_age) if failed else 0
+        early = bool(failed) and fresh(failed, wait)             # it still waits: only a forced run asks
+        if early and failed.get("fetched", 0) >= self.forced_at:
+            self.stats["cache_hits"] += 1
+            self._refuse(ck, FetchError("not asked again before %s: %s" % (
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(failed["fetched"] + wait)), failed.get("why"))),
+                failed, beside="\nfail")
         blocked = self.hosts.get(host, {}).get("blocked_until", 0)
-        if blocked > now:
+        if now < blocked <= now + RETRY_AFTER_MAX_S:             # a later one was noted by a clock that was wrong
             raise FetchError("%s asked us to wait (Retry-After) until %s" % (
                 host, time.strftime("%Y-%m-%d %H:%M", time.localtime(blocked))))
         headers = {"User-Agent": self.ua, "Accept-Encoding": "identity"}
@@ -757,30 +1029,71 @@ class Fetcher:
         if data is not None:
             headers["Content-Type"] = "application/json; charset=utf-8"
             extra = (data.encode(),)
-        elif meta and body is not None:
-            if meta.get("etag"):
-                headers["If-None-Match"] = meta["etag"]
-            if meta.get("last_modified"):
-                headers["If-Modified-Since"] = meta["last_modified"]
-        err = None
-        for attempt in range(1 if soft else 3):
+        # which answer "not modified" would mean: the long one, when it has an ETag, else the copy
+        by_big = bool(big and (big.get("etag") or big.get("last_modified")))
+        known = big if by_big else meta
+        if data is None and known:
+            if known.get("etag"):
+                headers["If-None-Match"] = known["etag"]
+            if known.get("last_modified"):
+                headers["If-Modified-Since"] = known["last_modified"]
+        err, cuts, cut_before, tries = None, 0, (big or {}).get("cut", 0), 1 if soft else 3
+        for attempt in range(tries):
             self._wait(host, delay)
             self.stats["requests"] += 1
             try:
                 status, rh, answer = self.transport(url, headers, self.timeout, *extra)
+                if 200 <= status < 300:
+                    answer = to_utf8(unpack(answer, rh.get("content-encoding"), status), rh.get("content-type"))
             except FetchError as e:
+                if e.size:
+                    rh = e.headers
+                    self._refuse(ck, e, big, fetched=self.clock(), size=e.size, etag=rh.get("etag", ""),
+                                 last_modified=rh.get("last-modified", ""))
+                # it answered, and would again: too slow, packed; or damaged each time
+                if e.status or isinstance(e, DamagedAnswer) and (attempt == tries - 1 or big and big.get("why")):
+                    if is_page:
+                        self._refuse(ck, e, big, fetched=self.clock(), why=str(e))
+                    raise
                 err = e
+                if failed:
+                    break
                 if not soft:
                     self.sleep(5 * 2 ** attempt)
                 continue
+            if status == 304 and by_big and data is None:
+                self.stats["not_modified"] += 1
+                self._refuse(ck, too_long(big["size"]), big, **dict(big, fetched=self.clock()))
             if status == 304 and body is not None:
                 self.stats["not_modified"] += 1
                 meta["fetched"] = self.clock()
                 self._save(ck, meta, body)
+                self.used.append((ck, False))
                 return body
             if 200 <= status < 300:
-                self._save(ck, {"url": url, "fetched": self.clock(), "etag": rh.get("etag", ""),
-                                "last_modified": rh.get("last-modified", "")}, answer)
+                if not is_page and is_noise(answer):         # a robots.txt: the last rules stay in the cache
+                    raise FetchError("the answer is no text", status)
+                new = {"url": url, "fetched": self.clock(), "etag": rh.get("etag", ""),
+                       "last_modified": rh.get("last-modified", "")}
+                if len(answer) > limit:
+                    self._refuse(ck, too_long(len(answer)), big, **new, size=len(answer))
+                if is_page and not self.min_age and html_cut(rh, answer) and (body is None or b"</html" in body.lower()):
+                    cuts += 1
+                    err = FetchError(CUT_OFF % url[:200])
+                    if cuts == 2:
+                        self.cut_hosts.add(host)
+                    if body is not None and 0 <= now - meta.get("fetched", 0) < KNOWN_CUT_S:
+                        if cuts == 2 or cut_before or host in self.cut_hosts or attempt == tries - 1:
+                            self._refuse(ck, err, big, fetched=new["fetched"], cut=cut_before + cuts)
+                    if cuts == 1 and cut_before < 3:
+                        self.sleep(5 * 2 ** attempt)
+                        continue
+                if wanted and not wanted(decode_body(answer)):
+                    self._refuse(ck, FetchError(NOT_WANTED % url[:200], status), big, fetched=new["fetched"], other=True)
+                if meta and meta.get("forgotten") == hashlib.sha1(answer).hexdigest():
+                    new["again"] = self.clock()          # forget
+                self._save(ck, new, answer)
+                self.used.append((ck, True))
                 return answer
             if status in (429, 503) and not soft:
                 ra = retry_after(rh.get("retry-after"), self.clock())
@@ -788,11 +1101,26 @@ class Fetcher:
                 raise FetchError("status %d from %s, Retry-After %ds" % (status, host, ra), status)
             if status >= 500:
                 err = FetchError("status %d for %s" % (status, url), status)
+                if failed:
+                    break
                 if not soft:
                     self.sleep(5 * 2 ** attempt)
                 continue
-            raise FetchError("status %d for %s" % (status, url), status)
+            err = FetchError("status %d for %s" % (status, url), status)
+            if status in (404, 410):
+                if early:
+                    err.status = None        # not "gone" yet: no event leaves the calendar sooner than without force
+                raise err
+            break
+        if back_off:
+            self._refuse(ck, err, failed, beside="\nfail", fetched=self.clock(), why=str(err),
+                         fails=(failed or {}).get("fails", 0) + (not early))
         raise err
+
+
+CUT_OFF = "network: the page ended before its </html>: %s"
+NOT_WANTED = "another page came in its place (maintenance?): %s"
+RETRY_AFTER_MAX_S = 7 * 86400
 
 
 def retry_after(value, now):
@@ -800,11 +1128,11 @@ def retry_after(value, now):
     if not value:
         return 3600
     value = value.strip()
-    if value.isdigit():
-        return min(int(value), 7 * 86400)
+    if value.isdecimal():
+        return min(int(value), RETRY_AFTER_MAX_S)
     try:
         t = email.utils.parsedate_to_datetime(value).timestamp()
-        return int(max(0, min(t - now, 7 * 86400)))
+        return int(max(0, min(t - now, RETRY_AFTER_MAX_S)))
     except (TypeError, ValueError):
         return 3600
 
@@ -821,8 +1149,37 @@ class Ctx:
     parse_errors: int = 0
     items_seen: int = 0
     log: object = None
-    too_long: int = 0                    # events over MAX_SPAN_DAYS left out by event_occs (no parse error)
+    too_long: int = 0                    # events over MAX_SPAN_DAYS that were left out (no parse error)
+    long_keys: set = dataclasses.field(default_factory=set)      # their keys: the source still lists them
+    no_end: bool = False                 # the unread "page" is an iCalendar feed without its END:VCALENDAR
+    unread: int = 0                      # pages that could not be read, so what they list may still be on
+    gone: int = 0                        # listed event pages that answer 404 or 410: seen, but no items any more
     capped: bool = False                 # stopped at max_pages or max_events_per_page: a partial read
+
+    def bad(self, error):
+        """Count an event that cannot be taken: too long, or not understood."""
+        if isinstance(error, TooLong):
+            self.too_long += 1
+            self.long_keys.add(error.key)
+        else:
+            self.parse_errors += 1
+
+
+def page_or_copy(src, ctx, url, counts=True, **kw):
+    """(text, error) of one page of many: when the site cannot give it now (5xx, 429, no answer, the run's
+    deadline) the text of the last good copy, so that a passing fault does not take details or events away.
+    The text is None when there is no copy, or when the page is gone (404, 410). counts: False for a page
+    that only adds text to an event of a list: what is on is known without it."""
+    try:
+        return ctx.fetcher.get(url, back_off=True, **kw), None
+    except FetchError as e:
+        text = None if e.status in (404, 410) else ctx.fetcher.last_copy(url, kw.get("max_bytes"))
+        if counts and text is None and e.status not in (404, 410):
+            ctx.unread += 1
+        if ctx.log and not e.told:
+            ctx.log("info", "page_unavailable source=%s url=%s error=[%s]%s" % (
+                src["id"], url, e, " (its last copy is used)" if text is not None else ""))
+        return text, e
 
 
 _MONTH_DATE = r"([A-Z][a-z]+ \d{1,2}, \d{4})"
@@ -948,14 +1305,12 @@ def fetch_civicplus(src, ctx):
                                      " ".join(x for x in (_itemprop(li, "addressRegion"),
                                                           _itemprop(li, "postalCode")) if x)) if x)
         if src.get("detail_pages", True):
-            try:
-                dpage = ctx.fetcher.get(detail_url, max_age=detail_age,
-                                        max_bytes=int(src.get("max_page_bytes", MAX_HTML_BYTES)))
+            dpage, _err = page_or_copy(src, ctx, detail_url, counts=False, max_age=detail_age,
+                                       wanted=functools.partial(_is_event_page, title),
+                                       max_bytes=int(src.get("max_page_bytes", MAX_HTML_BYTES)))
+            if dpage is not None:
                 dv, da, dd = civicplus_detail(dpage)
                 venue, address, desc = dv or venue, da, dd or desc
-            except FetchError as ex:
-                if ctx.log:
-                    ctx.log("info", "detail_unavailable source=%s eid=%s error=[%s]" % (src["id"], eid, ex))
         if venue.lower() in ("event location", "tbd", ""):
             venue = ""
         if not address and venue and loc:
@@ -966,7 +1321,7 @@ def fetch_civicplus(src, ctx):
         try:
             if all_day:
                 d1, d2 = s, (e or s)
-                n = span_days(d1, d2)
+                n = span_days(d1, d2, key)
                 for k in range(n):
                     day = d1 + dt.timedelta(days=k)
                     o = Occ(src["id"], key + ("#%d" % k if n > 1 else ""), title, day, **fields)
@@ -981,9 +1336,14 @@ def fetch_civicplus(src, ctx):
                     if o.start and not o.end:
                         o.notes.append("End time not announced.")
                 out.extend(occs)
-        except (ValueError, OverflowError):              # a span over MAX_SPAN_DAYS
-            ctx.parse_errors += 1
+        except (ValueError, OverflowError) as ex:
+            ctx.bad(ex)
     return out
+
+
+def _is_event_page(title, page):
+    """Is this the detail page of the event? It has marked fields, or at least the title."""
+    return "itemprop=" in page or title.casefold() in re.sub(r"\s+", " ", html_to_text(page)).casefold()
 
 
 def civicplus_detail(page):
@@ -1129,15 +1489,14 @@ def fetch_jsonld_sitemap(src, ctx):
             break
         pages += 1
         ctx.items_seen += 1
-        try:
-            page = ctx.fetcher.get(loc, max_age=page_age, stale_before=lm.timestamp() if lm else None,
-                                   max_bytes=max_bytes)
-        except FetchError as e:          # one dead page is normal in a sitemap
-            if "run deadline" in str(e):
-                raise
-            dead, last_err = dead + 1, e
-            if ctx.log:
-                ctx.log("info", "page_unavailable source=%s url=%s error=[%s]" % (src["id"], loc, e))
+        page, err = page_or_copy(src, ctx, loc, max_age=page_age, stale_before=lm.timestamp() if lm else None,
+                                 max_bytes=max_bytes)
+        if err:                          # one dead page is normal in a sitemap
+            if "run deadline" in str(err):
+                raise err
+            dead, last_err = dead + 1, err
+            ctx.gone += err.status in (404, 410)
+        if page is None:
             continue
         evs = page_jsonld(page)
         if not evs:
@@ -1178,8 +1537,8 @@ def _page_occs(src, ctx, loc, evs, seen, max_per_page):
     for ev, tag in zip(evs, _page_event_tags(evs, loc)):
         try:
             occs = _jsonld_event(src, ctx, loc, ev, tag)
-        except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
-            ctx.parse_errors += 1
+        except (KeyError, ValueError, TypeError, AttributeError, OverflowError) as e:
+            ctx.bad(e)
             continue
         mark = (occs[0].key, occs[0].day) if occs else None
         if mark in seen:                 # the same event twice (repeated block, other page)
@@ -1297,7 +1656,7 @@ def _jsonld_event(src, ctx, url, ev, tag=""):
     if date_only:
         d1 = s.date()
         d2 = e.date() if e and e.date() >= d1 else d1
-        n = span_days(d1, d2)
+        n = span_days(d1, d2, key)
         res = []
         for k in range(n):
             o = Occ(src["id"], key + ("#%d" % k if n > 1 else ""), title, d1 + dt.timedelta(days=k), **fields)
@@ -1329,8 +1688,8 @@ def fetch_tribe_events(src, ctx):
             ctx.items_seen += 1
             try:
                 out.extend(_tribe_event(src, ctx, ev, local))
-            except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
-                ctx.parse_errors += 1
+            except (KeyError, ValueError, TypeError, AttributeError, OverflowError) as e:
+                ctx.bad(e)
         url = data.get("next_rest_url")
         if not url:
             break
@@ -1378,7 +1737,7 @@ def _tribe_event(src, ctx, ev, local):
     key = "%s:%s" % (src["id"], eid)
     if ev.get("all_day"):
         d1, d2 = s.date(), e.date()
-        n = span_days(d1, d2)
+        n = span_days(d1, d2, key)
         res = []
         for k in range(n):
             o = Occ(src["id"], key + ("#%d" % k if n > 1 else ""), title, d1 + dt.timedelta(days=k), **fields)
@@ -1407,8 +1766,8 @@ def fetch_librarycalendar(src, ctx):
             if not ev.get("public", True) or ev.get("moderation_state", "published") != "published":
                 continue
             out.extend(_library_event(src, ctx, ev, types))
-        except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
-            ctx.parse_errors += 1
+        except (KeyError, ValueError, TypeError, AttributeError, OverflowError) as e:
+            ctx.bad(e)
     return out
 
 
@@ -1476,22 +1835,26 @@ def ics_unescape(v):
 
 
 def ics_components(text):
-    """Parse iCalendar text into a list of VEVENT dicts: {"NAME": [(params, value), ...],
+    """Parse iCalendar text into (list of VEVENT dicts, whole): {"NAME": [(params, value), ...],
     "_alarms": [trigger, ...]}. Lines are unfolded (CRLF or LF plus a space or tab); one linear pass;
-    other components (VTIMEZONE, VTODO, ...) are skipped. Raises SourceError when it is no
-    VCALENDAR."""
+    other components (VTIMEZONE, VTODO, ...) are skipped. whole: False when only the last line
+    END:VCALENDAR is missing. Raises SourceError when it is no VCALENDAR or ends inside a component."""
     text = text.lstrip("\ufeff")
     if not re.match(r"\s*BEGIN:VCALENDAR\b", text, re.I):
         raise SourceError("not an iCalendar file (no BEGIN:VCALENDAR)")
-    events, stack, ev, alarm = [], [], None, None
+    events, stack, ev, alarm, whole, name = [], [], None, None, False, ""
     for line in re.sub(r"\r?\n[ \t]", "", text).splitlines():
-        if not line or ":" not in line:
+        if not line.strip():
+            continue
+        if ":" not in line:
+            name = ""
             continue
         head, value = line.split(":", 1)
         parts = head.split(";")
         name = parts[0].strip().upper()
         if name == "BEGIN":
             comp = value.strip().upper()
+            whole = whole and comp != "VCALENDAR"
             stack.append(comp)
             if comp == "VEVENT" and stack[:-1] == ["VCALENDAR"]:
                 ev = {"_alarms": []}
@@ -1500,6 +1863,7 @@ def ics_components(text):
             continue
         if name == "END":
             comp = value.strip().upper()
+            whole = whole or comp == "VCALENDAR"
             if stack and stack[-1] == comp:
                 stack.pop()
             if comp == "VEVENT" and ev is not None:
@@ -1518,7 +1882,10 @@ def ics_components(text):
             alarm.setdefault(name, (params, value))
         elif ev is not None and len(stack) == 2:
             ev.setdefault(name, []).append((params, value))
-    return events
+    if not whole and (name != "END" or stack != ["VCALENDAR"]):
+        # half a feed must not pass for one with fewer events
+        raise SourceError("the iCalendar file is cut off (no END:VCALENDAR)")
+    return events, whole
 
 
 def ics_zone(tzid, default):
@@ -1707,17 +2074,37 @@ def hide_private(text):
     return _PRIVATE_ADDRESS.sub(r"\1...", text)
 
 
+def _clock_times(ev):
+    """times_are_local: every date-time of a VEVENT without its Z or TZID, so it is a clock time in the
+    calendar's zone. The dates of a series (EXDATE, RECURRENCE-ID, UNTIL ...) change with its start, or
+    they would no longer meet its days."""
+    for name in ("DTSTART", "DTEND", "RECURRENCE-ID", "EXDATE", "RDATE", "RRULE"):
+        if name in ev:
+            ev[name] = [({k: v for k, v in params.items() if k != "TZID"}, re.sub(r"(?i)(\dT\d{4,6})Z", r"\1", value))
+                        for params, value in ev[name]]
+
+
 def fetch_ics_feed(src, ctx):
     """Adapter for a plain iCalendar feed (an .ics URL) -> Occ list. VEVENTs are
     keyed by UID (a recurring series' occurrences by UID plus original day); RRULEs are expanded
     inside today..horizon (rrule_dates), EXDATE and RDATE honoured, RECURRENCE-ID overrides replace
-    their occurrence. STATUS:CANCELLED -> cancelled."""
+    their occurrence. STATUS:CANCELLED -> cancelled. times_are_local reads the clock times as they stand
+    (for a site that writes local times as UTC)."""
     body = ctx.fetcher.get(src["feed_url"], max_bytes=int(src.get("max_feed_bytes", ICS_MAX_BYTES)),
-                           robots_unavailable_ok=bool(src.get("robots_unavailable_ok", False)),
                            robots_disallow_ok=src.get("robots_disallow_ok", False) is True)
     if src.get("robots_disallow_ok") and ctx.log:
         ctx.log("info", "robots_disallow_ok source=%s (its feed_url is read whatever robots.txt says)" % src["id"])
-    events = ics_components(body)
+    events, whole = ics_components(body)
+    if not whole:                        # some feeds never have it; or the site cut the feed between two events
+        ctx.unread += 1
+        ctx.no_end = True
+        ctx.fetcher.forget(but_known=True)       # if so, "not modified" must not keep it that way
+        if ctx.log:
+            ctx.log("info", "no_calendar_end source=%s events=%d (the feed has no END:VCALENDAR; its events are taken, "
+                    "none is deleted)" % (src["id"], len(events)))
+    if src.get("times_are_local", False):
+        for ev in events:
+            _clock_times(ev)
     masters, overrides = {}, {}
     for ev in events:
         ctx.items_seen += 1
@@ -1739,8 +2126,8 @@ def fetch_ics_feed(src, ctx):
         try:
             out.extend(_ics_series(src, ctx, uid, ev, overrides))
         except (KeyError, ValueError, TypeError, IndexError, OverflowError) as e:
-            ctx.parse_errors += 1
-            if ctx.log:
+            ctx.bad(e)
+            if ctx.log and not isinstance(e, TooLong):
                 ctx.log("info", "parse_error source=%s uid=%s error=[%s]" % (src["id"], log_safe(uid[:60]), e))
     for (uid, rid), ev in overrides.items():     # an override of a series the feed does not carry
         if uid not in masters:
@@ -1748,8 +2135,8 @@ def fetch_ics_feed(src, ctx):
                 s, all_day = ics_value_dt(*ev["DTSTART"][0], ctx.tz)
                 out.extend(_ics_occ(src, ctx, uid, ev, s, all_day, _ics_length(ev, s, all_day, ctx.tz),
                                     "%s/%s" % (_ics_key(src, uid), rid.strftime("%Y%m%d")), single=False))
-            except (KeyError, ValueError, TypeError, IndexError, OverflowError):
-                ctx.parse_errors += 1
+            except (KeyError, ValueError, TypeError, IndexError, OverflowError) as e:
+                ctx.bad(e)
     return out
 
 
@@ -1822,7 +2209,10 @@ def _ics_series(src, ctx, uid, ev, overrides):
             occ_days.append((d, s2, o_ev, "%s/%s" % (base_key, d.strftime("%Y%m%d")), ln))
     out = []
     for _d, s, e_ev, key, ln in occ_days:
-        out.extend(_ics_occ(src, ctx, uid, e_ev, s, all_day, ln, key, single=not recurring))
+        try:
+            out.extend(_ics_occ(src, ctx, uid, e_ev, s, all_day, ln, key, single=not recurring))
+        except TooLong as e:             # the other dates of the series are still good
+            ctx.bad(e)
     return out
 
 
@@ -1863,7 +2253,7 @@ def _ics_occ(src, ctx, uid, ev, start, all_day, length, key, single):
                   category=cats, status=status)
     feed_uid = uid if (single and src.get("keep_uids") and SAFE_FEED_UID.fullmatch(uid)) else ""
     if all_day:
-        n = span_days(first_day, last_day)
+        n = span_days(first_day, last_day, key)
         res = []
         for k in range(n):
             o = Occ(src["id"], key + ("#%d" % k if n > 1 else ""), title, first_day + dt.timedelta(days=k), **fields)
@@ -1946,8 +2336,11 @@ def event_occs(src, ctx, ident, title, start, end=None, match="", status="", des
     last = max(first, last)
     if last < ctx.today or first > ctx.horizon:
         return []
-    if (last - first).days >= MAX_SPAN_DAYS:         # an exhibition, a season: not an event of a day
-        ctx.too_long += 1
+    key = _ics_key(src, str(ident))
+    try:
+        n = span_days(first, last, key)
+    except TooLong as e:                 # an exhibition, a season: not an event of a day
+        ctx.bad(e)
         return []
     for k in ("website", "source_url", "registration_url"):
         fields[k] = safe_url(fields.get(k) or "")
@@ -1958,10 +2351,8 @@ def event_occs(src, ctx, ident, title, start, end=None, match="", status="", des
     fields["address"] = join_place(fields.get("address"))[:300]
     fields.update(status=status or status_of(title),
                   description=description.strip()[:4000] if src.get("use_description", True) else "")
-    key = _ics_key(src, str(ident))
     if not all_day:
         return split_days(src["id"], key, title, start, end, ctx.tz, description, **fields)
-    n = (last - first).days + 1
     notes = list(fields.pop("notes", None) or [])
     return [Occ(src["id"], key + ("#%d" % k if n > 1 else ""), title, first + dt.timedelta(days=k),
                 notes=notes + (["Daily hours not announced."] if n > 1 else []), **fields) for k in range(n)]
@@ -1975,8 +2366,8 @@ def each_item(src, ctx, items, parse):
         try:
             out.extend(parse(item))
         except BAD_ITEM as e:
-            ctx.parse_errors += 1
-            if ctx.log:
+            ctx.bad(e)
+            if ctx.log and not isinstance(e, TooLong):
                 ctx.log("info", "parse_error source=%s error=[%s]" % (src["id"], log_safe(str(e)[:200])))
     return out
 
@@ -2085,13 +2476,29 @@ def fetch_escribe(src, ctx):
     return each_item(src, ctx, data["d"], lambda ev: _escribe_event(src, ctx, base, ev))
 
 
+# A document title that says that the meeting is off and nothing else. "Public Notice - Cancellation of the
+# Tax Sale" or "Minutes of the Meeting - Postponed Items" say nothing about the meeting they belong to.
+_MEETING_OFF = re.compile(
+    r"(?i)\W*(?:(?:public\s+)?notice\s+of\s+)?(?:the\s+)?(?:"
+    r"meeting\s+(?:cancel+ation|cancel+ed|postponed|postponement)|"
+    r"(?:cancel+ation|postponement)\s+of\s+(?:the\s+)?meeting|"
+    r"(?:cancel+ed|postponed)\s+meeting)(?:\s+notice)?\W*")
+
+
 def _escribe_event(src, ctx, base, ev):
     """One eSCRIBE meeting. Location holds the room, or the word CANCELLED; Description the lines of
-    the place."""
+    the place. A town may also only add a document, "Notice of Meeting Cancellation". An end of 23:55 on
+    the day of the start is what the system fills in when nobody set one."""
     start, end = (dt.datetime.strptime(ev[k], "%Y/%m/%d %H:%M:%S") if ev.get(k) else None
                   for k in ("StartDate", "EndDate"))
     room = html_to_text(ev.get("Location") or "")
+    papers = [str(x.get("Title") or "") for x in ev.get("MeetingDocumentLink") or [] if isinstance(x, dict)]
     status = status_of(ev["MeetingName"], room)
+    off = next((x for x in papers if _MEETING_OFF.fullmatch(x)), None)
+    if off and status == "CONFIRMED":
+        status = "POSTPONED" if "postpone" in off.lower() else "CANCELLED"
+    if end and end.date() == start.date() and end.time() == dt.time(23, 55):
+        end = None
     lines = [x for x in html_to_text(ev.get("Description") or "").splitlines() if x and not status_from_text(x)]
     if status_from_text(room):
         room = ""
@@ -2114,7 +2521,7 @@ def fetch_iqm2(src, ctx):
     a, b = ctx.today, last_day(src, ctx)
     url = "%s/Calendar.aspx?From=%d/%d/%d&To=%d/%d/%d&View=List" % (base, a.month, a.day, a.year,
                                                                   b.month, b.day, b.year)
-    page = ctx.fetcher.get(url, max_bytes=int(src.get("max_page_bytes", ICS_MAX_BYTES)))
+    page = ctx.fetcher.get(url, max_bytes=int(src.get("max_feed_bytes", ICS_MAX_BYTES)))
     if "pnlMeetings" not in page:
         raise SourceError("meeting list layout not recognised (no pnlMeetings) in %s" % url)
     found = dict(_IQM2_LINK.findall(page))               # one id is linked more than once
@@ -2515,10 +2922,16 @@ def fetch_assabet(src, ctx):
     y, m = ctx.today.year, ctx.today.month
     while (y, m) <= (last.year, last.month):
         url = "https://%s.assabetinteractive.com/calendar/%d-%s/" % (src["client"], y, _MONTH_PATHS[m - 1])
-        evs = page_jsonld(ctx.fetcher.get(url, max_age=3 * 3600, max_bytes=ICS_MAX_BYTES), LISTING_KEYS)
+        page = ctx.fetcher.get(url, max_age=3 * 3600, max_bytes=int(src.get("max_feed_bytes", ICS_MAX_BYTES)))
+        evs = page_jsonld(page, LISTING_KEYS)
         ctx.items_seen += len(evs)
-        if not evs and ctx.log:
-            ctx.log("info", "no_event_data source=%s url=%s" % (src["id"], url))
+        if not evs:
+            # the page of this month that lists nothing but closing days: no events yet; else who knows
+            if not re.search(r"""<body\b[^<>]*\bmonth-%s\b[^<>]*\byear-%d\b""" % (_MONTH_PATHS[m - 1], y), page) or \
+                    re.search(r"\blisting-event event (?!branch-closed)", page):
+                ctx.unread += 1
+            if ctx.log:
+                ctx.log("info", "no_event_data source=%s url=%s" % (src["id"], url))
         out += _page_occs(src, ctx, url, [_assabet_times(ev) for ev in evs], seen, 2000)
         y, m = (y + 1, 1) if m == 12 else (y, m + 1)
     return [o for o in out if o.day <= last]
@@ -3389,6 +3802,7 @@ def _utc_offset(td):
     return out + ("%02d" % (secs % 60) if secs % 60 else "")
 
 
+@functools.lru_cache(maxsize=64)
 def vtimezone(tzid, first_year, last_year):
     """VTIMEZONE text for an IANA zone, built from zoneinfo: one observance at the start of
     first_year, then one per offset change up to the end of last_year (explicit DTSTARTs, no RRULE,
@@ -3584,7 +3998,10 @@ def parse_existing(href, etag, text):
     day = None
     m = re.match(r"(\d{8})", dval)
     if m:
-        day = dt.datetime.strptime(m.group(1), "%Y%m%d").date()
+        try:
+            day = dt.datetime.strptime(m.group(1), "%Y%m%d").date()
+        except ValueError:          # an impossible date in one item must not end the run
+            day = None
     title = props.get("SUMMARY", ("", ""))[1].replace("\\,", ",").replace("\\;", ";")
     title = re.sub(r"^(CANCELLED|POSTPONED): ", "", title)
     try:
@@ -3626,10 +4043,15 @@ def http_transport(method, url, headers, body, timeout):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
     except urllib.error.HTTPError as e:
-        return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, e.read()
+        data = b""
+        with contextlib.suppress(OSError, http.client.HTTPException), e:
+            data = e.read()                  # when it breaks off the status says enough
+        return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, data
     except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError,
             http.client.HTTPException) as e:
-        raise DavError("CalDAV unreachable: %s" % (getattr(e, "reason", None) or repr(e)[:200]))
+        p = urllib.parse.urlsplit(url)      # not the whole URL: it could hold a password
+        raise DavUnreachable("CalDAV server %s://%s unreachable (caldav_url): %s" % (
+            p.scheme, p.netloc.rpartition("@")[2], getattr(e, "reason", None) or repr(e)[:200]))
 
 
 class CalDAV:
@@ -3653,11 +4075,14 @@ class CalDAV:
             body = body.encode("utf-8")
         status, rh, data = self.transport(method, self.base + path, h, body, self.timeout)
         if status in (401, 403):
-            raise DavAuthError("%s %s -> %d" % (method, path, status))
+            raise DavAuthError("%s %s -> %d: %s" % (method, path, status, (
+                "the server refused the login, check caldav_user and the password" if status == 401 else
+                "the user may not use this address, check collection in the config and the user's rights on the server")))
         if status == 412:
             raise DavConflict("%s %s -> 412" % (method, path))
         if status not in ok:
-            raise DavError("%s %s -> %d" % (method, path, status))
+            raise DavError("%s %s -> %d%s" % (method, path, status, " (is caldav_url a CalDAV server?)"
+                                              if method == "PROPFIND" and status in (400, 405, 501) else ""))
         return status, rh, data
 
     def props(self, path):
@@ -3749,19 +4174,203 @@ class CalDAV:
 
 
 # ----------------------------------------------------------------------------------------------
+# a calendar file (`file` in the config) in place of a collection on a CalDAV server
+class IcsFile:
+    """One .ics file behind the methods of the CalDAV client that sync_calendar uses, so a calendar in a
+    file goes through the same sync. list_items reads the file, put and delete change the entries in
+    memory, commit writes the file once and only when its content changes. The file must be towncal's
+    own; an event that something else added to it stays as it is."""
+
+    def __init__(self, path, props, tzid):
+        """path: the .ics file; props: calendar_props of the calendar; tzid: its time zone."""
+        self.path = os.path.realpath(path)   # a symbolic link stays one, its target is written
+        self.head = props
+        self.tzid = tzid
+        self.old, self.items, self.zones, self.rest = b"", {}, {}, []
+
+    def _read(self):
+        """The bytes of the file, b"" when there is none yet; DavError when it cannot be read."""
+        try:
+            with open(self.path, "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            folder = os.path.dirname(self.path)
+            if os.path.isdir(folder):
+                return b""
+            raise DavError("the folder %s does not exist: create it, or correct file in the config" % folder) from None
+        except OSError as e:
+            raise DavError("%s unreadable: %s" % (self.path, e.strerror or e)) from None
+
+    def props(self, _path):
+        """A file needs no provision: it is always there, as an empty calendar before the first run."""
+        return {"calendar": True}
+
+    def list_items(self, path):
+        """All events of the file: {href: (etag, iCalendar text)}, with the hrefs that they would have in
+        the collection path. DavError for a file that is damaged or not towncal's."""
+        self.old, self.items, self.zones, self.rest = self._read(), {}, {}, []
+        foreign = DavError("%s is damaged or was not written by towncal, so it is left alone: move it away, or choose "
+                           "another name for file in the config" % self.path)
+        try:
+            lines = re.split(r"\r?\n", self.old.decode().strip())
+        except UnicodeDecodeError:
+            raise foreign from None
+        if lines == [""]:
+            return {}
+        part, ours = None, False
+        for ln in lines[1:-1]:
+            if part is None:
+                ours = ours or ln.startswith("PRODID:-//towncal//")
+                if ln.startswith("BEGIN:"):
+                    part = [ln]
+                continue
+            part.append(ln)
+            if ln != "END:" + part[0][6:]:
+                continue
+            text = "\r\n".join(part)
+            if part[0] == "BEGIN:VEVENT":
+                ex = parse_existing("", "", text)
+                href = path + ex.uid + ".ics"
+                if href in self.items or not (ex.managed or SAFE_FEED_UID.fullmatch(ex.uid)):
+                    href = "%sother-%d" % (path, len(self.items))
+                self.items[href] = (self._etag(text), text)
+            elif part[0] == "BEGIN:VTIMEZONE":
+                self.zones.update((x[5:], text) for x in part if x.startswith("TZID:"))
+            else:
+                self.rest.append(text)
+            part = None
+        if not ours or part or b"\0" in self.old or [lines[0], lines[-1]] != ["BEGIN:VCALENDAR", "END:VCALENDAR"]:
+            raise foreign
+        return dict(self.items)
+
+    @staticmethod
+    def _etag(text):
+        """Etag of an event: a hash of its text."""
+        return '"%s"' % hashlib.sha256(text.encode()).hexdigest()[:32]
+
+    def _expect(self, href, etag):
+        """DavConflict unless the event at href has this etag (none: there is no event)."""
+        if self.items.get(href, ("",))[0] != (etag or ""):
+            raise DavConflict("%s in %s is not what it was" % (href, self.path))
+
+    def put(self, href, ical, etag=None):
+        """Take over one event (the VEVENT of ical), new without an etag."""
+        self._expect(href, etag)
+        # source text cannot end the event early: in a content line a new line is escaped or folded
+        start = ical.index("BEGIN:VEVENT\r\n")
+        text = ical[start:ical.index("\r\nEND:VEVENT", start)] + "\r\nEND:VEVENT"
+        self.items[href] = (self._etag(text), text)
+        return self.items[href][0]
+
+    def delete(self, href, etag):
+        """Take out one event (mirror_delete)."""
+        if not etag:
+            raise DavError("refusing a delete without an etag: %s" % href[:200])
+        self._expect(href, etag)
+        del self.items[href]
+
+    def render(self):
+        """The whole file: its name and colour, the time zones in use, then the events by date and UID."""
+        name = ical_escape(self.head["displayname"])
+        lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:" + PRODID, "CALSCALE:GREGORIAN", "NAME:" + name,
+                 "X-WR-CALNAME:" + name, "X-WR-TIMEZONE:" + self.tzid]
+        if self.head["description"]:
+            lines.append("X-WR-CALDESC:" + ical_escape(self.head["description"]))
+        lines.append("X-APPLE-CALENDAR-COLOR:" + ical_escape(self.head["color"]))
+        years, events = {}, []
+        for href, (_etag, text) in self.items.items():
+            flat = re.sub(r"\r\n[ \t]", "", text)
+            for tzid, year in re.findall(r'(?m)^[A-Z-]+;(?:[^:\r\n]*;)?TZID="?([^";:\r\n]+)[^:\r\n]*:(\d{4})', flat):
+                years.setdefault(tzid, []).append(int(year))
+            day = re.search(r"(?m)^DTSTART[^:\r\n]*:(\S+)", flat)
+            events.append((day[1] if day else "", href, text))
+        out = [fold(x) for x in lines]
+        for tzid, seen in sorted(years.items()):
+            try:
+                out += vtimezone(tzid, min(seen) - 1, max(seen) + 1).split("\n")
+            except (KeyError, ValueError, OSError):  # not an IANA name: an event that something else added
+                out += [self.zones[tzid]] if tzid in self.zones else []
+        out += self.rest + [text for _day, _href, text in sorted(events)]
+        return ("\r\n".join(out + ["END:VCALENDAR"]) + "\r\n").encode()
+
+    def commit(self, write=True):
+        """Write the file when its content changes; True when it does (write=False: only say so). The new
+        content replaces the old in one step, a reader never sees half a file. DavConflict when the file
+        was changed since list_items, DavError when it cannot be written."""
+        new = self.render()
+        if new == self.old or not (self.old or self.items):
+            return False
+        if not write:
+            return True
+        if self._read() != self.old:
+            raise DavConflict("%s was changed by something else during the run" % self.path)
+        tmp = ""
+        try:
+            try:
+                st = os.stat(self.path)
+                mode, group = st.st_mode & 0o777, st.st_gid
+            except FileNotFoundError:
+                mask = os.umask(0o022)
+                os.umask(mask)
+                mode, group = 0o666 & ~mask, -1
+            fd, tmp = tempfile.mkstemp(prefix=".towncal-", dir=os.path.dirname(self.path))
+            with os.fdopen(fd, "wb") as f:
+                f.write(new)
+                f.flush()
+                with contextlib.suppress(PermissionError):   # a group this user is not in cannot be kept
+                    os.fchown(f.fileno(), -1, group)
+                os.fchmod(f.fileno(), mode)
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+            tmp = ""
+        except OSError as e:
+            raise DavError("cannot write %s: %s" % (self.path, e.strerror or e)) from None
+        finally:
+            if tmp:
+                os.unlink(tmp)
+        self.old = new
+        return True
+
+
+# ----------------------------------------------------------------------------------------------
 # state
 class State:
     def __init__(self, path):
-        """Load the state JSON (empty state when missing or unreadable)."""
-        self.path = path
+        """Load the state JSON. Missing: an empty state. Damaged: what can be used of it, and damaged says
+        so (no run may fail for good because of a file that only holds counters)."""
+        self.path, self.damaged = path, False
         try:
-            with open(path) as f:
-                self.data = json.load(f)
-        except (OSError, ValueError):
-            self.data = {}
-        self.data.setdefault("version", 1)
-        self.data.setdefault("calendars", {})
-        self.data.setdefault("hosts", {})
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            data = {}
+        except (OSError, *BAD_JSON):
+            data = None
+        self.data = self._table(data)
+        self.data["version"] = 1
+        for key in ("calendars", "hosts"):
+            table = self._table(self.data.get(key, {}))
+            self.data[key] = {k: self._table(v) for k, v in table.items()}
+        for c in self.data["calendars"].values():
+            c["sources"] = {k: self._table(v) for k, v in self._table(c.get("sources", {})).items()}
+            for table in [c, *c["sources"].values()]:
+                self._numbers(table)
+        for h in self.data["hosts"].values():
+            self._numbers(h)
+
+    def _table(self, value):
+        """value when it is a table, else an empty one."""
+        if isinstance(value, dict):
+            return value
+        self.damaged = True
+        return {}
+
+    def _numbers(self, table):
+        """Take out what should be a number and is none."""
+        for k in ("failures", "next_try", "last_seen", "drop_since", "drop_runs", "caldav_failures", "blocked_until", "deletes_waited"):
+            if k in table and not (type(table[k]) in (int, float) and math.isfinite(table[k])):
+                self.damaged = True
+                del table[k]
 
     def cal(self, name):
         """State dict of one calendar, created on first use."""
@@ -3770,10 +4379,20 @@ class State:
         return c
 
     def save(self):
-        """Write the state atomically."""
+        """Write the state atomically. The temporary file is made new: never written through a link
+        that somebody who owns the folder left there."""
         tmp = self.path + ".tmp"
-        with open(tmp, "w") as f:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o666)
+        with os.fdopen(fd, "w") as f:
             json.dump(self.data, f, indent=1, sort_keys=True)
+        if self.damaged:                         # for whoever wants to know what happened to it
+            with contextlib.suppress(OSError):
+                os.replace(self.path, self.path + ".damaged")
+            self.damaged = False
         os.replace(tmp, self.path)
 
 
@@ -3831,6 +4450,11 @@ def check_collection_path(path):
     if not re.fullmatch(r"(/[A-Za-z0-9_.@+-]+){2,}/", path) or any(x in (".", "..") for x in segs):
         raise ValueError("collection must look like /user/name/, got %r" % path)
     return path
+
+
+def collection_path(cal):
+    """The collection of a calendar; for a calendar in a file a made-up one, which only names its entries."""
+    return "/file/%s/" % cal["name"] if cal.get("file") else check_collection_path(cal["collection"])
 
 
 def item_href(collection, uid, raw=False):
@@ -3900,7 +4524,7 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
     g = cfg["global"]
     name = cal["name"]
     tz = ZoneInfo(cal["timezone"])
-    path = check_collection_path(cal["collection"])
+    path = collection_path(cal)
     cs = state.cal(name)
     t0 = clock()
     cs["last_attempt"] = iso(now_utc())
@@ -3934,6 +4558,9 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
         log("crit", "caldav_auth calendar=%s error=[%s]" % (name, e))
         return 2, counts
     except (DavError, ET.ParseError) as e:
+        if cal.get("file"):
+            log("crit", "calendar_file calendar=%s error=[%s]" % (name, e))
+            return 2, counts
         n = cs.get("caldav_failures", 0) + 1
         if not args.dry_run:
             cs["caldav_failures"] = n
@@ -3970,8 +4597,10 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
     keep_from = today - dt.timedelta(days=int(cal.get("past_days", 0)))
     # per source: skip it while backing off, fetch and parse it, then record success or failure in the
     # state (failures back off exponentially, up to 24 h) and collect its occurrences
-    occs = []
+    occs, long_keys = [], set()          # long_keys: events that are listed but too long to be taken
     alert_after = int(g.get("source_alert_after", 4))
+    if not cal["source"]:
+        log("info", "no_sources calendar=%s (there is no [[calendar.source]] below it in the config, so nothing is read)" % name)
     for src in cal["source"]:
         sid = src["id"]
         ss = cs["sources"].setdefault(sid, {"failures": 0})
@@ -3979,7 +4608,7 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
             if mirror:
                 mirror_hold.append("source %s disabled" % sid)
             continue
-        if not args.force and ss.get("next_try", 0) > clock():
+        if not args.force and clock() < ss.get("next_try", 0) <= clock() + BACKOFF_MAX_H * 3600:      # later: the clock was wrong
             counts["sources_skipped"] += 1
             unavailable.add(sid)
             log("info", "source_backoff calendar=%s source=%s failures=%d next_try=%s" % (
@@ -3988,43 +4617,75 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
         filt = Filters(cal.get("filters"), src)
         ctx = Ctx(fetcher, tz, keep_from, horizon, filt.keep, log=log)
         # fetch; an empty or mostly unreadable result counts as a failure of the source
-        err = None
+        err, usable = None, True             # usable: the answers were what they should be
+        fetcher.used.clear()
+        fetcher.robots_unavailable_ok = bool(src.get("robots_unavailable_ok", False))
         try:
             found = [o for o in ADAPTERS[src["type"]](src, ctx) if filt.keep_place(o.venue, o.address)]
             cap = int(src.get("max_events", 2000))
             if len(found) > cap:
                 err = "too many events: %d > max_events %d (nothing taken from this source)" % (len(found), cap)
             elif ctx.items_seen == 0 and not src.get("allow_empty", False):
-                err = "empty: no items in the source (layout change or outage?)"
+                err, usable = "empty: no items in the source (layout change or outage?)", False
             elif ctx.parse_errors and ctx.parse_errors >= max(3, ctx.items_seen // 2):
-                err = "parse: %d of %d items unreadable" % (ctx.parse_errors, ctx.items_seen)
+                err, usable = "parse: %d of %d items unreadable" % (ctx.parse_errors, ctx.items_seen), False
         except (FetchError, SourceError) as e:
-            err = str(e)
+            err, usable = str(e), isinstance(e, FetchError)
         except Exception as e:          # a parser bug must not stop the other sources
-            err = "bug: %s: %s" % (type(e).__name__, e)
+            err, usable = "bug: %s: %s" % (type(e).__name__, e), False
         counts["parse_errors"] += ctx.parse_errors
         if not args.dry_run:
             ss["last_attempt"] = iso(now_utc())
         # failed source: its entries are held as they are; warn only on every 4th failure after the threshold
         if err:
+            if not usable:
+                fetcher.forget()
             err = hide_private(err)
             unavailable.add(sid)
             counts["sources_failed"] += 1
             n = ss.get("failures", 0) + 1
             if not args.dry_run:
+                ss.pop("drop_since", None)      # a drop counts as lasting only across good reads
+                ss.pop("drop_runs", None)
                 ss.update(failures=n, last_error=err[:300],
-                          next_try=clock() + min(2 ** (n - 1), 24) * 3600 - 300)
+                          next_try=clock() + min(2 ** min(n - 1, 10), BACKOFF_MAX_H) * 3600 - 300)
             lvl = "warn" if n >= alert_after and (n - alert_after) % 4 == 0 else "info"
             log(lvl, "source_failed calendar=%s source=%s failures=%d error=[%s]" % (name, sid, n, err[:300]))
             continue
         # source read fine: sanity-check the item count against the last run, then reset its failure state
+        items = ctx.items_seen - ctx.gone
         last_seen = ss.get("last_seen", 0)
-        if last_seen >= 5 and ctx.items_seen < last_seen * 0.3:
-            log("warn", "source_suspicious calendar=%s source=%s items=%d before=%d (big drop; nothing is "
-                "deleted, check the source)" % (name, sid, ctx.items_seen, last_seen))
-            mirror_hold.append("source %s dropped from %d to %d items" % (sid, last_seen, ctx.items_seen))
+        # the count the next run compares with: after a big drop it stays the old one until the drop
+        # has lasted DROP_HOLD_S or --force says it is real
+        accepted, drop = items, None
+        if mirror and "last_seen" not in ss:
+            # the state is new or was lost: the events read now against those the calendar has of the source
+            items = len({event_key(o.key) for o in found if o.day >= keep_from} | ctx.long_keys)
+            last_seen = len({min(own) for own in ({event_key(k) for k in ex.keys if k.split(":")[0] == sid}
+                                                  for ex in existing.values() if ex.day and ex.day >= keep_from) if own})
+        many_gone = ctx.gone >= 3 and ctx.gone > ctx.items_seen * 0.3 and items < last_seen * 0.7
+        if last_seen >= 5 and items < last_seen * 0.3 or many_gone:
+            since = min(ss.get("drop_since", clock()), clock())      # not in the future: the hold would not end
+            if args.force or clock() - since >= DROP_HOLD_S:
+                log("warn" if mirror else "info", "source_drop_accepted calendar=%s source=%s items=%d before=%d "
+                    "(%s; the new number counts from now on)" % (
+                        name, sid, items, last_seen,
+                        "--force" if args.force else "it lasted %d days" % ((clock() - since) // 86400)))
+            else:
+                accepted, drop = ss.get("last_seen"), (since, ss.get("drop_runs", 0) + 1)
+                log("warn" if drop[1] == 1 else "info", "source_suspicious calendar=%s source=%s items=%d "
+                    "before=%d run=%d (big drop%s; nothing is deleted while it is new, check the source)" % (
+                        name, sid, items, last_seen, drop[1],
+                        ", %d event pages are gone" % ctx.gone if ctx.gone else ""))
+                mirror_hold.append("source %s dropped from %d to %d items" % (sid, last_seen, items))
+        if "last_seen" not in ss and any(k.split(":")[0] == sid for ex in existing.values() for k in ex.keys):
+            # the state is new or was lost: a big drop could not be seen in this run
+            mirror_hold.append("source %s: its usual number of items is not known yet" % sid)
         if ctx.items_seen == 0:
             mirror_hold.append("source %s empty" % sid)
+        if ctx.unread:
+            mirror_hold.append("source %s: %s" % (sid, "its feed has no END:VCALENDAR" if ctx.no_end else
+                                                  "%d pages could not be read" % ctx.unread))
         if ctx.capped:
             mirror_hold.append("source %s stopped at its page or event limit" % sid)
         if ctx.parse_errors:
@@ -4036,11 +4697,19 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
             log("ok", "recovered calendar=%s what=source source=%s after_failures=%d" % (name, sid, ss["failures"]))
         if not args.dry_run:
             ss.update(failures=0, last_error="", next_try=0, last_ok=iso(now_utc()),
-                      last_seen=ctx.items_seen, last_kept=len(found))
+                      last_kept=len(found))
+            if accepted is not None:         # None: the usual number is not known, and this is not it
+                ss["last_seen"] = accepted
+            if drop:
+                ss.update(drop_since=drop[0], drop_runs=drop[1])
+            else:
+                ss.pop("drop_since", None)
+                ss.pop("drop_runs", None)
         counts["sources_ok"] += 1
         if ctx.too_long:
             log("info", "too_long calendar=%s source=%s count=%d (events over %d days are left out)" % (
                 name, sid, ctx.too_long, MAX_SPAN_DAYS))
+            long_keys |= ctx.long_keys
         for o in found:
             o.priority = int(src.get("priority", 0))
             o.source_name = src.get("name", sid)
@@ -4131,7 +4800,8 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
             continue
         plan.append((e, ex, None))
     # entries whose source is healthy but no longer lists them: log only, never delete; with
-    # mirror_delete they are deleted when every source was read fine this run
+    # mirror_delete they are deleted when every source was read fine this run. The days of an event that
+    # has become too long stay as they are: its source still lists it
     seen_keys = {o.key for o in occs}
     ok_sources = {s["id"] for s in cal["source"] if cs["sources"].get(s["id"], {}).get("failures", 1) == 0}
     if mirror:
@@ -4139,9 +4809,12 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
             mirror_hold.append("%d sources failed, %d skipped" % (counts["sources_failed"], counts["sources_skipped"]))
         if not cal["source"] or counts["sources_ok"] != len(cal["source"]):
             mirror_hold.append("not every source was read (%d of %d)" % (counts["sources_ok"], len(cal["source"])))
-    deletes, held_back = [], 0
+    deletes, held_back, long_kept = [], 0, 0
     for ex in existing.values():
         if ex.uid in used or not ex.day or ex.day < keep_from:
+            continue
+        if any(event_key(k) in long_keys for k in ex.keys):
+            long_kept += 1
             continue
         if mirror and not (ex.keys & seen_keys):
             if not mirror_hold:
@@ -4153,6 +4826,9 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
             log("info", "missing calendar=%s uid=%s day=%s title=[%s] (kept; disappearing from a source is "
                 "not a cancellation)" % (name, ex.uid, ex.day, ex.title[:80]))
 
+    if long_kept:
+        log("info", "too_long_kept calendar=%s entries=%d (their event now lasts over %d days; they stay as they "
+            "are)" % (name, long_kept, MAX_SPAN_DAYS))
     if held_back:
         log("info", "mirror_delete_held calendar=%s entries=%d (no source lists them, but this run may not "
             "delete: %s)" % (name, held_back, "; ".join(mirror_hold)[:300]))
@@ -4170,8 +4846,8 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
         cs["last_plan_blocked"] = len(plan) + len(deletes)
         return 1, counts
     # write the plan one entry at a time; a conflict is retried next run, a write error sets rc 1
-    rc = 0
-    for e, ex, patched in plan:
+    rc, gone = 0, 0                      # gone: writes in a row without an answer of the server
+    for n, (e, ex, patched) in enumerate(plan):
         try:
             href = guard_href(path, item_href(path, e.uid, e.raw_uid) if not ex else ex.href,
                               e.uid if e.raw_uid else None, any_name=any_name and ex is not None)
@@ -4188,8 +4864,10 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
         try:
             dav.put(href, ical, etag=ex.etag if ex else None)
             counts["added" if not ex else "updated"] += 1
+            gone = 0
         except DavConflict:
             counts["conflicts"] += 1
+            gone = 0                     # it answered
             log("info", "conflict calendar=%s uid=%s (changed meanwhile; retried next run)" % (name, e.uid))
         except DavAuthError as err:
             log("crit", "caldav_auth calendar=%s error=[%s]" % (name, err))
@@ -4198,6 +4876,22 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
             counts["write_errors"] += 1
             rc = 1
             log("warn", "write_failed calendar=%s uid=%s error=[%s]" % (name, e.uid, err))
+            gone = gone + 1 if isinstance(err, DavUnreachable) else 0
+            if gone == 3:                # not a timeout for each of 200 entries
+                log("warn", "caldav_gone calendar=%s left=%d (no answer to three writes in a row; the rest is written "
+                    "next run)" % (name, len(plan) - n - 1))
+                break
+    waited = 0                           # runs in a row in which a failed write held the deletes
+    if deletes and (counts["write_errors"] or counts["conflicts"]):
+        # what is deleted here may be what one of the failed writes should have put in its place
+        waited = cs.get("deletes_waited", 0) + 1
+        log("info" if waited % 4 else "warn", "mirror_delete_held calendar=%s entries=%d runs=%d (not every write went "
+            "through; deleted in the first run in which all do)" % (name, len(deletes), waited))
+        deletes = []
+    if not args.dry_run:
+        cs.pop("deletes_waited", None)
+        if waited:
+            cs["deletes_waited"] = waited
     # mirror_delete: our entries that no source lists any more (guards checked above), one at a time
     for ex in deletes:
         try:
@@ -4226,6 +4920,22 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
             counts["write_errors"] += 1
             rc = 1
             log("warn", "write_failed calendar=%s uid=%s error=[%s] (delete)" % (name, ex.uid, err))
+    # a calendar file is written now, once, with all changes; a CalDAV server has them already
+    if cal.get("file"):
+        changes = counts["added"] + counts["updated"] + counts["deleted"]
+        try:
+            if dav.commit(write=not args.dry_run) or (args.dry_run and changes):
+                print("%sWRITE %s (%d events)" % ("WOULD " if args.dry_run else "", log_safe(cal["file"]), len(dav.items) +
+                                                  (counts["added"] - counts["deleted"] if args.dry_run else 0)))
+        except DavError as err:              # nothing of this run is in the file
+            counts.update(added=0, updated=0, deleted=0)
+            if isinstance(err, DavConflict):
+                counts["conflicts"] += changes
+                log("info", "conflict calendar=%s error=[%s] (not written; retried next run)" % (name, err))
+            else:
+                counts["write_errors"] += 1
+                rc = 1
+                log("warn", "write_failed calendar=%s error=[%s]" % (name, err))
     if unmanaged:
         log("info", "unmanaged_items calendar=%s count=%d (not ours, never touched)" % (name, unmanaged))
     # summary line for the log and the state file
@@ -4301,6 +5011,21 @@ def check_filters(table, where):
                 raise ValueError("%s: %s has a bad regex %r: %s" % (where, k, pat, e))
 
 
+def check_calendar_file(c, files):
+    """Fill in the full path of a calendar's file; ValueError when it cannot be one. files: the ones that
+    other calendars of the config have."""
+    if not isinstance(c["file"], str) or not c["file"].endswith(".ics"):
+        raise ValueError("calendar %r: file must be the name of an .ics file, got %r" % (c["name"], c["file"]))
+    c["file"] = os.path.expanduser(c["file"])
+    if not os.path.isabs(c["file"]):
+        raise ValueError("calendar %r: file must be a full path (or start with ~/), got %r" % (c["name"], c["file"]))
+    if os.path.realpath(c["file"]) in files:
+        raise ValueError("calendar %r: another calendar has the same file" % c["name"])
+    files.add(os.path.realpath(c["file"]))
+    if c.get("adopt_feed_uids") or c.get("adopt_any_file_name"):
+        raise ValueError("calendar %r: adopt_feed_uids and adopt_any_file_name are for a collection, not for a file" % c["name"])
+
+
 def load_config(path):
     """Read and validate the TOML config; fills global defaults and checks every calendar."""
     with open(path, "rb") as f:
@@ -4309,26 +5034,39 @@ def load_config(path):
     cals = cfg.get("calendar") or []
     if not cals:
         raise ValueError("config has no [[calendar]]")
-    for k in ("caldav_url", "caldav_user"):
-        if not g.get(k):
-            raise ValueError("config [global] needs %s" % k)
-    check_caldav_url(g["caldav_url"], bool(g.get("allow_insecure_caldav", False)))
+    if any("collection" in c for c in cals):          # calendars in files need no server
+        for k in ("caldav_url", "caldav_user"):
+            if not g.get(k):
+                raise ValueError("config [global] needs %s (or give the calendar a file instead of a collection)" % k)
+        check_caldav_url(g["caldav_url"], bool(g.get("allow_insecure_caldav", False)))
     g["state_dir"] = os.path.expanduser(g.get("state_dir") or default_state_dir())
     if g.get("password_file"):
         g["password_file"] = os.path.expanduser(g["password_file"])
     g.setdefault("user_agent", DEFAULT_USER_AGENT)
     if g.get("syslog") and g.get("syslog_facility", "user") not in logging.handlers.SysLogHandler.facility_names:
         raise ValueError("config [global] syslog_facility %r unknown" % g["syslog_facility"])
-    names = set()
+    names, files = set(), set()
     for c in cals:
-        for k in ("name", "collection", "display_name", "timezone"):
+        for k in ("name", "display_name", "timezone"):
             if not c.get(k):
-                raise ValueError("calendar needs %s" % k)
+                raise ValueError("calendar %r needs %s" % (c.get("name", ""), k))
         if c["name"] in names or not re.fullmatch(r"[a-z0-9-]+", c["name"]):
             raise ValueError("calendar name %r invalid or used twice" % c["name"])
         names.add(c["name"])
-        check_collection_path(c["collection"])
-        ZoneInfo(c["timezone"])                       # unknown zone -> error now, not mid-run
+        if bool(c.get("collection")) == bool(c.get("file")):
+            raise ValueError("calendar %r needs either collection (a calendar on the CalDAV server, \"/user/name/\") or "
+                             "file (a calendar file on this computer, \"~/name.ics\"), %s" % (
+                                 c["name"], "not both" if c.get("file") else "and has neither"))
+        if c.get("file"):
+            check_calendar_file(c, files)
+        else:
+            check_collection_path(c["collection"])
+        try:                                          # unknown zone -> error now, not mid-run
+            ZoneInfo(c["timezone"])
+        except (KeyError, ValueError, TypeError, OSError):
+            raise ValueError("calendar %r: unknown time zone %r; write a name like America/Chicago or Europe/Berlin (if "
+                             "that is what it is, this system has no time zone data: install its tzdata package)"
+                             % (c["name"], c["timezone"])) from None
         for k in ("mirror_delete", "adopt_any_file_name", "adopt_feed_uids"):
             if k in c and not isinstance(c[k], bool):
                 raise ValueError("calendar %r: %s must be true or false" % (c["name"], k))
@@ -4365,6 +5103,8 @@ def load_config(path):
                 raise ValueError("source %r: organization must be the school's number" % s["id"])
             if "robots_disallow_ok" in s and (s["type"] != "ics_feed" or not isinstance(s["robots_disallow_ok"], bool)):
                 raise ValueError("source %r: robots_disallow_ok is for ics_feed only, true or false" % s["id"])
+            if s["type"] == "ics_feed" and not isinstance(s.get("times_are_local", False), bool):
+                raise ValueError("source %r: times_are_local must be true or false" % s["id"])
             if "api_key" in s:
                 raise ValueError("source %r: write the API key into a file that only you can read (chmod 600) and "
                                  "set api_key_file to its path" % s["id"])
@@ -4405,6 +5145,9 @@ def read_secret(path, var, environ, need):
                                 % (path, st.st_mode & 0o777, path))
         with open(path, encoding="utf-8") as f:
             secret = f.read().strip("\r\n")
+    except FileNotFoundError:
+        raise PasswordError("%s unreadable: there is no such file; write the password or key into it and run: "
+                            "chmod 600 %s" % (path, path)) from None
     except OSError as e:
         raise PasswordError("%s unreadable: %s" % (path, e.strerror or e))
     if not secret:
@@ -4416,8 +5159,9 @@ def read_password(g, environ=os.environ):
     """The CalDAV password: from [global] password_file or the environment variable named by
     password_env (default TOWNCAL_PASSWORD)."""
     var = g.get("password_env", "TOWNCAL_PASSWORD")
-    return read_secret(g.get("password_file"), var, environ,
-                       "no password: set password_file in [global] or the environment variable %s" % var)
+    secret = read_secret(g.get("password_file"), var, environ,
+                         "no password: set password_file in [global] or the environment variable %s" % var)
+    return secret.split("\n", 1)[0].rstrip("\r")     # further lines of the file are notes
 
 
 def read_api_key(src, environ=os.environ):
@@ -4495,21 +5239,35 @@ def page_links(page, url):
     return list(out.items())
 
 
+def json_lists(data):
+    """(path, list) of the lists of objects in a JSON value, the shallowest first: at the top, or up to four
+    keys down. A list is looked into only when it holds a single thing, else every event with a list of its
+    own would be one."""
+    level = [("", data)]
+    for _depth in range(5):
+        below = []
+        for path, value in level:
+            if isinstance(value, list) and value and isinstance(value[0], dict):
+                yield path, value
+            parts = value.items() if isinstance(value, dict) else \
+                [("0", value[0])] if isinstance(value, list) and len(value) == 1 else []
+            below += [((path + "." if path else "") + key, x) for key, x in parts if isinstance(x, (dict, list)) and
+                      key and "." not in key and key.isprintable()]     # "items" is split at dots; no control characters
+        level = below
+
+
 def guess_json(url, data):
-    """A json_feed for an answer that holds a list of objects with a title and a date, else None."""
-    places = [("", data)] + ([(k, v) for k, v in data.items()] if isinstance(data, dict) else [])
-    for path, items in places:
-        if "." in path or not path.isprintable():       # "items" is split at dots; no control characters
-            continue
-        if not (isinstance(items, list) and items and isinstance(items[0], dict)):
-            continue
-        prefix = "attributes." if isinstance(items[0].get("attributes"), dict) else ""
+    """The json_feeds for an answer that holds lists of objects with a title and a date (one list for each part
+    of a country, say)."""
+    out = []
+    for path, items in json_lists(data):
+        prefix = next((k + "." for k in ("attributes", "properties") if isinstance(items[0].get(k), dict)), "")
         names = {k.lower(): k for k in json_path(items[0], prefix.rstrip("."))}
         found = {f: prefix + next(names[n] for n in known if n in names)
                  for f, known in _FIELD_NAMES.items() if any(n in names for n in known)}
         if {"title", "start"} <= set(found):
-            return "json_feed", {"url": url, **({"items": path} if path else {}), "fields": found}
-    return None
+            out.append(("json_feed", {"url": url, **({"items": path} if path else {}), "fields": found}))
+    return out[:DISCOVER_TRIES]
 
 
 def guess_rss(url, items, today):
@@ -4543,7 +5301,7 @@ def find_sources(url, page, get, today):
         return [("ics_feed", {"feed_url": url})]
     if text.startswith(("[", "{")):
         try:
-            return [x for x in [guess_json(url, json.loads(text))] if x]
+            return guess_json(url, json.loads(text))
         except BAD_JSON:
             return []
     if re.match(r"(?s)(?:<\?xml.{0,3000}?)?<(?:rss|feed|rdf:RDF)\b", text):
@@ -4564,6 +5322,12 @@ def find_sources(url, page, get, today):
     ics += ["https://www.meetup.com/%s/events/ical/" % m[1] for x, _t in [(url, "")] + links
             for m in [re.match(r"https?://(?:www\.)?meetup\.com/([\w-]{3,})/(?:events/?)?(?:[?#]|$)", x)]
             if m and m[1].lower() not in ("find", "topics", "cities", "help", "login", "register", "about", "apps", "pro", "blog", "meetup-pro")]
+    ics += ["https://%s/engage/events.ics" % m[1].lower() for x, _t in [(url, "")] + links
+            for m in [re.match(r"(?i)https?://([\w-]+\.campuslabs\.com)/engage(?:[/?#]|$)", x)] if m]
+    agenda = re.search(r"(?:\b|_)agendas\\?/(\d{1,12})\b" if host_of(url) == "openagenda.com" else
+                       r"\bopenagenda\.com/(?:[a-z]{2}/)?agendas/(\d{1,12})\b", page)
+    if agenda:
+        ics.append("https://openagenda.com/agendas/%s/events.v2.ics" % agenda[1])
     plugin = re.search(r"""(?i)["'](https?://[^"'<>\s]{1,500})?/wp-content/plugins/events-manager/""", page)
     if plugin or re.search(r"""["']events-manager-js\b|\bem-event-meta-datetime\b|\bid=["']em-view-\d""", page):
         base = plugin[1] if plugin and plugin[1] and host_of(plugin[1]) == host_of(url) else root
@@ -4623,6 +5387,8 @@ def toml_source(typ, keys, used=()):
                                          keys.get("page_url") or keys.get("sitemap_url") or keys.get("website") or "")
     group = re.match(r"https://www\.meetup\.com/([\w-]+)/", keys.get("feed_url", ""))
     name = group[1] if group else name
+    part = keys.get("items", "").split(".")[:-1]        # "scotland.events": which of several lists
+    name = " ".join([name] + part)
     first = ident = _slug("%s %s" % (re.sub(r"^www\.", "", name), typ.split("_")[0]))
     while ident in used:
         ident = "%s-%d" % (first, int(ident[len(first) + 1:] or 1) + 1)
@@ -4668,13 +5434,15 @@ def cmd_discover(args, transport, say=functools.partial(print, flush=True)):
     with tempfile.TemporaryDirectory(prefix="towncal-") as cache:
         fetcher = Fetcher(cache, args.user_agent, min_delay=2, transport=transport, deadline=time.time() + 600,
                           sleep=_patient_sleep)
+        fetcher.min_age = 3600           # one look at the site: no address is asked twice
 
         def get(address):
             """The text of an address or None; what was wrong goes into the output."""
             try:
                 return fetcher.get(address, max_age=3600, max_bytes=ICS_MAX_BYTES)
             except FetchError as e:
-                say("# not read: %s" % log_safe(e)[:300])
+                say("# not read: %s" % log_safe(e).replace("allow_private_hosts in [global] permits it", "discover reads "
+                                                           "public addresses only")[:300])
                 return None
 
         # the address alone can say enough: then the page itself is not asked for
@@ -4746,10 +5514,11 @@ def cmd_status(cfg, state, args):
         if args.calendar and cal["name"] != args.calendar:
             continue
         cs = state.cal(cal["name"])
-        print("calendar %s (%s)" % (cal["name"], cal["collection"]))
+        print("calendar %s (%s)" % (cal["name"], log_safe(cal.get("file") or cal["collection"])))
         print("  last attempt: %s" % cs.get("last_attempt", "never"))
         print("  last success: %s" % cs.get("last_success", "never"))
-        print("  caldav failures in a row: %s" % cs.get("caldav_failures", 0))
+        if not cal.get("file"):
+            print("  caldav failures in a row: %s" % cs.get("caldav_failures", 0))
         if cs.get("last_plan_blocked"):
             print("  LAST RUN BLOCKED: %s planned changes over the limit" % cs["last_plan_blocked"])
         print("  last counts: %s" % json.dumps(cs.get("last_summary", {}), sort_keys=True))
@@ -4768,7 +5537,8 @@ def main(argv=None, transport=None, dav_transport=None, environ=os.environ, log_
     """Command-line entry: parse arguments, load config, take the lock and run the chosen command; returns the exit code."""
     ap = argparse.ArgumentParser(prog="towncal", description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter,
-                                 epilog="Exit codes: 0 ok, 1 warnings, 2 CalDAV trouble, 3 crash.")
+                                 epilog="Exit codes: 0 ok, 1 a source failed or a safety limit held the writes back, "
+                                        "2 password or\nCalDAV trouble, 3 invalid config or crash.")
     ap.add_argument("--config", default=default_config_path(environ),
                     help="config file (default: %(default)s)")
     ap.add_argument("--version", action="version", version="towncal " + VERSION)
@@ -4782,7 +5552,7 @@ def main(argv=None, transport=None, dav_transport=None, environ=os.environ, log_
             p.add_argument("--dry-run", action="store_true", help="plan and print, write nothing")
         if c == "run":
             p.add_argument("--force", action="store_true",
-                           help="ignore source back-off and the change-count limit")
+                           help="ignore the back-off of sources and pages and the change-count limit")
             p.add_argument("--offline", action="store_true", help="use only cached source responses")
     p = sub.add_parser("discover", help="look at a website and print the source blocks that fit it")
     p.add_argument("url", help="the site's events page (or its home page, or a feed)")
@@ -4794,7 +5564,16 @@ def main(argv=None, transport=None, dav_transport=None, environ=os.environ, log_
     for a in ("dry_run", "force", "offline"):
         if not hasattr(args, a):
             setattr(args, a, False)
-    cfg = load_config(args.config)
+    try:
+        cfg = load_config(args.config)
+        if args.calendar and args.calendar not in [c["name"] for c in cfg["calendar"]]:
+            raise ValueError("no calendar is named %r; there is: %s" % (
+                args.calendar, ", ".join(c["name"] for c in cfg["calendar"])))
+    except FileNotFoundError:
+        return config_error(args.config, "there is no such file: copy towncal.example.toml there and edit it, or name "
+                                         "yours with --config FILE")
+    except (OSError, ValueError) as e:   # also a TOML error, which names the line
+        return config_error(args.config, getattr(e, "strerror", None) or e)
     g = cfg["global"]
     handlers = log_handlers
     if handlers is None:
@@ -4802,29 +5581,34 @@ def main(argv=None, transport=None, dav_transport=None, environ=os.environ, log_
             if g.get("syslog") and not args.dry_run and args.cmd != "status" else []
     log = Logger(args.dry_run or args.cmd == "status", handlers=handlers)
     os.makedirs(g["state_dir"], mode=0o700, exist_ok=True)
-    state = State(os.path.join(g["state_dir"], "state.json"))
+    state_file = os.path.join(g["state_dir"], "state.json")
     if args.cmd == "status":
-        return cmd_status(cfg, state, args)
+        return cmd_status(cfg, State(state_file), args)
     try:
         with run_lock(os.path.join(g["state_dir"], LOCK_NAME)):
-            try:
-                password = read_password(g, environ)
-            except PasswordError as e:
-                log("crit", "password_unavailable error=[%s]" % e)
-                return 2
-            dav = CalDAV(g["caldav_url"], g["caldav_user"], password, int(g.get("timeout", 30)), dav_transport,
-                         user_agent=g["user_agent"])
-            del password
+            state = State(state_file)        # read under the lock: another run may have written it just now
+            if state.damaged:
+                log("warn", "state_damaged file=%s (what could not be read starts empty: failures, waiting times and "
+                    "the usual size of the sources; the calendars are not affected)" % state_file)
+            cals = [c for c in cfg["calendar"] if args.calendar in (None, c["name"]) and c.get("enabled", True) is not False]
+            rc, dav = 0, None
+            if not all(c.get("file") for c in cals):
+                try:
+                    dav = CalDAV(g["caldav_url"], g["caldav_user"], read_password(g, environ), int(g.get("timeout", 30)),
+                                 dav_transport, user_agent=g["user_agent"])
+                except PasswordError as e:   # the calendars in files do not need it
+                    log("crit", "password_unavailable error=[%s]" % e)
+                    rc, cals = 2, [c for c in cals if c.get("file")]
+                    if not cals:
+                        return rc
             fetcher = Fetcher(os.path.join(g["state_dir"], "http-cache"), g["user_agent"],
                               timeout=int(g.get("timeout", 30)), min_delay=float(g.get("min_delay", 3)),
                               offline=args.offline, transport=transport, host_state=state.data["hosts"],
                               allow_private=g.get("allow_private_hosts", []),
-                              deadline=time.time() + 60 * float(g.get("run_deadline_minutes", 45)))
-            rc = 0
-            for cal in cfg["calendar"]:
-                if args.calendar and cal["name"] != args.calendar:
-                    continue
-                if cal.get("enabled", True) is False:
+                              deadline=time.time() + 60 * float(g.get("run_deadline_minutes", 45)), force=args.force)
+            for cal in cals:
+                if args.cmd == "provision" and cal.get("file"):
+                    print("provision %s: nothing to do, towncal run writes %s" % (cal["name"], log_safe(cal["file"])))
                     continue
                 if args.cmd == "provision":
                     try:
@@ -4837,13 +5621,14 @@ def main(argv=None, transport=None, dav_transport=None, environ=os.environ, log_
                         log("warn", "provision_failed calendar=%s error=[%s]" % (cal["name"], e))
                         rc = 2
                     continue
-                r, _counts = sync_calendar(cfg, cal, dav, fetcher, state, log, args)
+                target = IcsFile(cal["file"], calendar_props(cal), cal["timezone"]) if cal.get("file") else dav
+                r, _counts = sync_calendar(cfg, cal, target, fetcher, state, log, args)
                 rc = max(rc, r)
-            if not args.dry_run:
+            if not args.dry_run and not args.offline:      # old copies say nothing about the health of a source
                 state.save()
-                if args.cmd == "run" and not args.offline:
+                if args.cmd == "run":
                     fetcher.prune(int(g.get("cache_max_age_days", 30)))
-            elif args.cmd == "run":
+            elif args.dry_run and args.cmd == "run":
                 print("dry run: nothing written, source health not updated; requests=%d not_modified=%d cache=%d"
                       % (fetcher.stats["requests"], fetcher.stats["not_modified"], fetcher.stats["cache_hits"]))
             return rc
@@ -4853,6 +5638,12 @@ def main(argv=None, transport=None, dav_transport=None, environ=os.environ, log_
     finally:
         for h in handlers:
             h.close()
+
+
+def config_error(path, error):
+    """Say on stderr what is wrong with the config; returns the exit code."""
+    print("towncal: level=crit config_invalid file=%s error=[%s]" % (log_safe(path), log_safe(error)[:500]), file=sys.stderr)
+    return 3
 
 
 def cli():

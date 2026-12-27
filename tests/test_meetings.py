@@ -245,6 +245,44 @@ class TestEscribe(unittest.TestCase):
                                                    "calendarEndDate": "2027-04-08T00:00:00-04:00"})
         self.assertEqual(len(calls), 1)
 
+    def test_cancelled_by_a_document_and_no_end(self):
+        paper = lambda *titles: [{"Title": t, "Format": ".pdf"} for t in titles]
+        out = fetch(self.SRC, [("GetCalendarMeetings", {"d": [
+            escribe(self.ID % n, "Audit Committee", "2027/01/%d 13:00:00" % (10 + n), "2027/01/%d %s" % (10 + n, end),
+                    MeetingDocumentLink=papers)
+            for n, (end, papers) in enumerate((
+                ("23:55:00", paper("Agenda", "Notice of Meeting Cancellation")), ("22:30:00", paper("Meeting Notice")),
+                ("15:00:00", paper("Report on the cancelled bridge")), ("15:00:00", None)))]})])[0]
+        self.assertEqual([(o.status, o.end and o.end.strftime("%H:%M")) for o in out],
+                         [("CANCELLED", None), ("CONFIRMED", "22:30"), ("CONFIRMED", "15:00"), ("CONFIRMED", "15:00")])
+
+    def test_only_a_document_about_the_meeting_itself_counts(self):
+        for title, want in (
+                ("Notice of Meeting Cancellation", "CANCELLED"), ("Meeting Cancelled", "CANCELLED"), ("MEETING CANCELED.", "CANCELLED"),
+                ("Notice of Cancellation of the Meeting", "CANCELLED"), ("Meeting Cancellation Notice", "CANCELLED"),
+                ("Public Notice of Postponement of Meeting", "POSTPONED"), ("Postponed Meeting", "POSTPONED"),
+                ("Public Notice - Cancellation of the Tax Sale", "CONFIRMED"), ("Minutes of the Meeting - Postponed Items", "CONFIRMED"),
+                ("Notice: by-law for cancelled permits", "CONFIRMED"), ("Meeting Notice", "CONFIRMED"), ("Agenda", "CONFIRMED"),
+                ("Report on the cancelled bridge", "CONFIRMED"), ("Notice of Meeting Cancellation Fees", "CONFIRMED"),
+                ("Cancelled Meeting Room Bookings", "CONFIRMED"), ("", "CONFIRMED")):
+            out = fetch(self.SRC, [("GetCalendarMeetings", {"d": [escribe(
+                self.ID % 1, "Council", "2027/01/18 09:30:00", "2027/01/18 16:30:00",
+                MeetingDocumentLink=[{"Title": "Agenda"}, {"Title": title}])]})])[0]
+            with self.subTest(title):
+                self.assertEqual([o.status for o in out], [want])
+
+    def test_only_the_filled_in_end_is_no_end(self):
+        for end, want in (("2027/01/18 23:55:00", [None]), ("2027/01/18 23:59:00", ["23:59"]), ("2027/01/18 23:54:00", ["23:54"]),
+                          ("2027/01/20 23:55:00", [None] * 3), (None, [None])):
+            out = fetch(self.SRC, [("GetCalendarMeetings", {"d": [escribe(self.ID % 1, "Budget Days", "2027/01/18 09:30:00", end)]})])[0]
+            self.assertEqual([o.end and o.end.strftime("%H:%M") for o in out], want, end)
+
+    def test_the_meeting_s_own_words_come_first(self):
+        out = fetch(self.SRC, [("GetCalendarMeetings", {"d": [escribe(
+            self.ID % 1, "Council", "2027/01/18 09:30:00", "2027/01/18 16:30:00", Location="POSTPONED",
+            MeetingDocumentLink=[{"Title": "Meeting Cancelled"}])]})])[0]
+        self.assertEqual([o.status for o in out], ["POSTPONED"])
+
     def test_error_answer(self):
         with self.assertRaises(es.SourceError):
             fetch(self.SRC, [("GetCalendarMeetings", {"Message": "There was an error"})])
