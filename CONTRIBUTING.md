@@ -4,7 +4,7 @@ Issues and pull requests are welcome, especially new source types that towns and
 reports of CalDAV servers other than Radicale that towncal works (or fails) with.
 
 - Run the tests before you send a change: `python3 -m unittest discover -s tests` (no network
-  needed). The CI runs the same on Python 3.11, 3.13 and 3.14. `tests/test_radicale_integration.py`
+  needed). The CI runs the same on Python 3.11 to 3.15. `tests/test_radicale_integration.py`
   runs only when the `radicale` package is installed; please run it when you touch the CalDAV code.
 - Keep it to the Python standard library and one module (`towncal.py`). The tool is meant to be
   copied onto a small server and run from cron or a systemd timer.

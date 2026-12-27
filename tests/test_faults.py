@@ -22,6 +22,7 @@ import urllib.parse
 from unittest import mock
 
 import test_community as community           # not its test classes by name: they would run here again
+import test_councils as councils
 import test_meetings as meetings
 from test_community import biblio, book_club, communico, localist, revize
 from test_general import rss
@@ -97,6 +98,10 @@ def sources():
             ("2026-december", month(("Knit", "2026-12-10", {}))), ("2027-january", month(("Chess", "2027-01-05", {})))]),
         "recdesk": ({"client": "exampleton"}, [("GetCalendarItems", {"Events": [
             community.TestRecDesk.item(), community.TestRecDesk.item(EventScheduleId=2, StartTimeISO8601="2026-12-17T08:30:00Z")]})]),
+        "myrec": ({"client": "exampleton"}, [("GetCalendarPublic", [councils.myrec(), councils.myrec(start="12/17/2026 7:30:00 PM", end="")])]),
+        "mobilize": ({"organization": 5}, [("/events", {"data": [councils.mobilize(1, day[0]), councils.mobilize(2, day[1])]})]),
+        "oparl": ({"system_url": councils.SYSTEM}, councils.oparl_pages([councils.meeting(1, day[0]), councils.meeting(2, day[1])])),
+        "boardbook": ({"organization": 40}, [("Organization/40", councils.board_page(councils.board_row(1), councils.board_row(2, "December 17, 2026 at 7:00 PM")))]),
         "apptegy": ({"organization": 77}, [
             ("page_no=2", community.TestApptegy.page([community.TestApptegy.item(2, title="Play", start_at="2027-01-20T18:00:00.000-05:00",
                                                              end_at=None)])),
@@ -119,8 +124,10 @@ class Site:
     def __init__(self, pages):
         self.pages = [[part, body if isinstance(body, str) else json.dumps(body)] for part, body in pages]
         self.faults = {}                      # part -> status, body or exception
+        self.asked = []                       # the addresses
 
     def __call__(self, url, headers, timeout, data=None):
+        self.asked.append(url)
         if url.endswith("/robots.txt"):
             return 404, {}, b""
         for part, body in self.pages:
@@ -321,6 +328,23 @@ class TestLastCopy(unittest.TestCase):
             self.assertTrue(any("page_unavailable" in t and "its last copy is used" in t for t in e.levels("info")), e.lines)
             e.web.faults.clear()                 # the same fault that lasts is named once a week
             run(e, advance_h=30)
+
+    def test_a_detail_page_that_is_gone_is_not_asked_for_in_every_run(self):
+        """The event is still in the list, so it stays with the text of the last good copy."""
+        e = world("civicplus_calendar", {"base_url": "https://town.example", "categories": {"25": "Events"}, "months_ahead": 0,
+                                         "detail_max_age_hours": 1},
+                  [("EID=1", '<div itemprop="description">Bring a chair.</div><ul itemprop="documents"></ul>'),
+                   ("month=12", cp_page({25: [cp_li(1, "Concert", "December 12, 2026, 3:00 PM - 8:00 PM")]}))])
+        after = dict(e.dav.items)
+        self.assertIn("Bring a chair.", list(after.values())[0][1])
+        e.web.faults["EID=1"] = 404
+        rc, c = run(e, advance_h=2)
+        self.assertEqual((rc, c["unchanged"], c["deleted"], e.dav.items), (0, 1, 0, after), e.lines)
+        asked = len(e.web.asked)
+        for _n in range(8):
+            rc, c = run(e, advance_h=1)
+            self.assertEqual((rc, c["unchanged"], c["deleted"], e.dav.items), (0, 1, 0, after), e.lines)
+        self.assertEqual(sum("EID=1" in url for url in e.web.asked[asked:]), 3)      # after 1, 2 and 4 hours
 
     def test_a_detail_page_that_is_refused_holds_no_deletes(self):
         """The list says what is on; the page of an event only adds text to it."""

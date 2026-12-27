@@ -63,6 +63,9 @@ exclude_title = [
 ]
 include_title = []
 exclude_category = ['(?i)meeting', '(?i)holiday']
+# only_times = ['sat-sun', 'mon-fri 17:00-24:00']     # the weekend, and after work
+# only_age = ['(?i)child|famil|all ages']             # best at one source: many sites do not say
+# exclude_paid = true                                 # leave out events with a price
 
 # --- the organizer of the town festivals: most authoritative for its own events --------------
 [[calendar.source]]
@@ -246,7 +249,7 @@ detail_max_age_hours = 72
 # [[calendar.source]]
 # id = "council"
 # name = "Town of Exampleton (meetings)"
-# type = "legistar"           # or "civicclerk", "escribe", "iqm2"
+# type = "legistar"           # or "civicclerk", "escribe", "iqm2"; "boardbook" and "oparl" have other keys (README)
 # client = "exampleton"       # the town's name in the site's address
 # only_title = ['(?i)council', '(?i)school board']    # leave it out to take every board
 # [[calendar.source]]

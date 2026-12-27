@@ -5,6 +5,44 @@ All notable changes to this project are written down here. The format follows
 [Semantic Versioning](https://semver.org/). The version is written in `towncal.py` (`VERSION`,
 `towncal --version`) and in `pyproject.toml`.
 
+## [0.7.0] - 2026-12-27
+
+**The first run after this update** may write many entries at once in three cases: with a `caldav_url` that has a
+path (all changes, and with `mirror_delete` all deletes, that never reached the calendar), with `only_venue`
+(entries of events that moved away from that place), and with `civicplus_calendar` (texts that come back, see
+below). A calendar with more than `max_changes_per_run` of them writes nothing and warns `too_many_changes`. Look at
+`towncal run --dry-run`, then run `towncal run --force` once.
+
+### Added
+
+- Filters for a calendar or a source: `only_times` (the weekend, after work), `only_age` and `exclude_age`,
+  `only_free`, and `exclude_paid`. `json_feed` can read a field `ages`.
+- Source types `oparl` (councils in Germany), `boardbook` (school boards), `myrec` (town recreation), and `mobilize`
+  (volunteer and civic events). `towncal discover` finds the first three.
+- Tested with Nextcloud, Baïkal, and Xandikos (README, "CalDAV servers"). `tests/test_own_server.py` tries a CalDAV
+  server of your own.
+- A server that wants a Digest login (Baïkal's default) is named as the reason of the refusal.
+
+### Fixed
+
+- A `caldav_url` with a path, such as Nextcloud's `/remote.php/dav`: the first run worked, but no later change
+  reached an entry (warning `foreign_href`, "not ours to write").
+- Items that a server names by their whole URL (Xandikos) are found.
+- `towncal provision` on Xandikos said that the new calendar "exists but is not a calendar collection".
+- `mirror_delete` with `only_venue`: an event of a `civicplus_calendar` was deleted when its page, which names the
+  place, could not be read or was gone.
+- An event that has an entry and moves to a place that `only_venue` does not take is kept current. Its entry showed
+  the old place before. (In a mirror calendar it is deleted, as before.)
+
+### Changed
+
+- `civicplus_calendar`: the page of an event that is gone (404 or 410) while the event is still in the list was
+  asked for in every run. It now waits like a page that fails, 1, 2, 4 ... hours, and is logged once a week. The text
+  and the place of its last good copy stay in the entry while the cache has that copy (`cache_max_age_days`). The
+  event pages of a sitemap are still looked at in every run.
+- `robots.txt disallows` says so when the rules come from an old copy, because the robots.txt of the site cannot be
+  read at the moment (`robots_unavailable_ok`).
+
 ## [0.6.0] - 2026-12-27
 
 **The first run after this update** may rewrite many entries once: those of `escribe` (ends) and of feeds

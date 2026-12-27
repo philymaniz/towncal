@@ -891,6 +891,44 @@ class TestMain(unittest.TestCase):
         self.assertEqual(es.default_config_path({"TOWNCAL_CONFIG": "/y.toml"}), "/y.toml")
 
 
+
+class TestOtherServers(unittest.TestCase):
+    """Answers that differ from Radicale's: how a server names an item, and how it says that there is no calendar."""
+
+    def items(self, base, coll, prefix):
+        def transport(method, url, headers, body, timeout):
+            self.assertEqual(url, base + coll)
+            return 207, {}, ("<m:multistatus xmlns:m='DAV:' xmlns:c='urn:ietf:params:xml:ns:caldav'>" + "".join(
+                "<m:response><m:href>%s%s</m:href><m:propstat><m:prop><m:getetag>1</m:getetag><c:calendar-data>%s</c:calendar-data>"
+                "</m:prop></m:propstat></m:response>" % (prefix, x, t) for x, t in ((coll, ""), (coll + "a%40b.ics", "x"))) +
+                "</m:multistatus>").encode()
+        return list(es.CalDAV(base, "u", "p", transport=transport).list_items(coll))
+
+    def test_the_address_of_an_item(self):
+        host, nc, coll = "https://cloud.example.org", "/remote.php/dav", "/calendars/alice/town/"
+        for base, path, prefix in ((host, coll, ""), (host, nc + coll, ""), (host + nc, coll, nc), (host + nc + "/", coll, nc),
+                                   (host, coll, host), (host + nc, coll, host + nc), (host + nc, coll, "http://inner:80" + nc),
+                                   (host + "/dav", coll, ""),                    # a proxy that takes the part away
+                                   (host + "/dav", "/dav/town/", ""), (host + "/dav", "/dav/town/", "/dav")):
+            self.assertEqual(self.items(base.rstrip("/"), path, prefix), [path + "a@b.ics"], (base, path, prefix))
+
+    def test_a_server_that_wants_digest(self):
+        for asks, digest in (('Digest realm="x", qop="auth"', True), ('Basic realm="x"', False), ('Digest realm="x", Basic realm="x"', False), ("", False)):
+            client = es.CalDAV("http://127.0.0.1", "u", "p", transport=lambda *a: (401, {"www-authenticate": asks}, b""))
+            with self.assertRaises(es.DavAuthError) as e:
+                client.props("/a/b/")
+            self.assertEqual(("Digest login" in str(e.exception), "check caldav_user" in str(e.exception)), (digest, not digest))
+
+    def test_no_calendar_inside_of_a_207(self):
+        for status, want in (("404 Not Found", None), ("404", None), ("200 OK", {})):
+            xml = "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/a/b/</d:href><d:status>HTTP/1.1 %s</d:status></d:response></d:multistatus>"
+            client = es.CalDAV("http://127.0.0.1", "u", "p", transport=lambda *a: (207, {}, (xml % status).encode()))
+            self.assertEqual(client.props("/a/b/"), want)
+        # a property that is missing is no missing calendar
+        env = Env()
+        self.assertTrue(env.client.props(COLL)["calendar"])
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=1)

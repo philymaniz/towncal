@@ -19,9 +19,9 @@ arrives after the game; switch on `mirror_delete` and a game that is removed or 
 not linger (see "Supported sources" and "Mirror calendars").
 
 - One Python file, standard library only (Python 3.11+), POSIX (Linux, BSD, macOS).
-- Tested on: Ubuntu 24.04 with Python 3.11 to 3.15 and Radicale 3.9 as the CalDAV server (all tests); the
-  CI runs the unit tests on Python 3.11, 3.13 and 3.14. Other POSIX systems and CalDAV servers should work
-  but have not been tested yet; reports are welcome.
+- Tested on: Ubuntu 24.04 with Python 3.11 to 3.15 and Radicale 3.9 as the CalDAV server (all tests), also with
+  Nextcloud, Baïkal, and Xandikos. The CI runs the unit tests on the same Python versions. Other POSIX systems
+  and CalDAV servers should work but have not been tested yet. Reports are welcome.
 - Run it from cron or a systemd timer, a few times a day.
 - It only adds and updates its own entries. It never deletes anything, unless you switch on the
   opt-in special case `mirror_delete` for a calendar (see "Mirror calendars").
@@ -83,8 +83,8 @@ calendars"):
   now) is a failure, not a feed with fewer events. Such a page is asked for no more often than a good one; after 7
   days without the tag it is believed, and `mirror_delete` then deletes what it no longer lists. When one event page of a `jsonld_sitemap` or `civicplus_calendar` source cannot be
   read now, or a maintenance page came in place of a CivicPlus event, its last good copy is used
-  (`page_unavailable`; while the fault lasts the line comes once a week, but in every run for a page that is gone
-  or a site that asks to wait). A page that is back is read by itself, normally within a day. A source that
+  (`page_unavailable`; while the fault lasts the line comes once a week, but in every run for a `jsonld_sitemap` page
+  that is gone or a site that asks to wait). A page that is back is read by itself, normally within a day. A source that
   suddenly returns under 30% of its usual number of items is reported
   (`source_suspicious`), and so is a sitemap of which 3 or more pages, over 30%, are suddenly gone (404 or 410).
   The old number stays the one to compare with until the drop has lasted 3 days
@@ -157,6 +157,8 @@ source:
 | `libcal` | LibCal by Springshare (public and university libraries) | The calendar is at `https://<name>.libcal.com/`. Set `base_url` to that address. All public calendars of the library are read; for one of them set `calendar_id` to its number (the `cal[]=` or `cid=` number in the links of the calendar page). For one branch: `only_venue = ['(?i)^central']`. The staff contact and the number of free seats are not copied. |
 | `assabet` | Assabet Interactive (public libraries, mostly New England) | The calendar is at `https://<client>.assabetinteractive.com/calendar/`. Set `client`. One page is read per month. |
 | `recdesk` | RecDesk (town recreation departments) | The calendar is at `https://<client>.recdesk.com/Community/Calendar`. Set `client`. Taken are the programs (classes, trips, camps). Bookings of halls and fields can carry the names of private people and are left out; the log line `recdesk_skipped` shows their letters, and `event_types = ['P', 'X']` would add type `X`. Private items and items of a member are never taken. |
+| `myrec` | MyRec (town recreation departments) | The calendar is at `https://<client>.myrec.com/info/calendar/default.aspx`. Set `client`. Taken are the programs, one entry for each date. The calendar does not name the place. Bookings of halls and fields can carry the names of private people and are never taken |
+| `mobilize` | Mobilize (volunteer and civic events, many of them political), one organization | Set `organization` to its number: it is the `id` of `sponsor` in the answer of `https://api.mobilize.us/v1/events`, or ask the organization. Of an event with a private address only the town is taken, and never the contact person |
 | `apptegy` | Apptegy (websites of schools and school districts) | The page source of the school's events page names `thrillshare.com/api/v4/o/<number>/cms/events`; `towncal discover` finds the number. Set `organization` to it and `website` to the events page (the events have no pages of their own). |
 | `mlb_schedule` | Major League Baseball, one team | Set `team` to the team's number: open `https://statsapi.mlb.com/api/v1/teams?sportId=1` in a browser and look for its `id` (Boston is 111). The service is for personal, non-commercial use. Home games only: `only_venue = ['^Fenway Park$']`. |
 | `nhl_schedule` | National Hockey League, one team | Set `team` to the team's three letters as in its scores ("BOS"). |
@@ -175,6 +177,8 @@ follow only some boards, use `only_title`, for example `only_title = ['(?i)counc
 | `civicclerk` | CivicClerk (CivicPlus) | The meeting portal is at `https://<client>.portal.civicclerk.com`. Set `client`. The entries link to the portal, not to the single meeting. |
 | `escribe` | eSCRIBE | The meeting calendar is at `https://pub-<client>.escribemeetings.com`. Set `client` (without `pub-`). |
 | `iqm2` | IQM2, also called Accela Meeting Portal | The meeting calendar is at `https://<client>.iqm2.com/Citizens/Calendar.aspx`. Set `client`. These sites ask for 60 seconds between two requests, so the source takes a minute. |
+| `boardbook` | BoardBook Premier (school boards in the United States) | The meetings are at `https://meetings.boardbook.org/Public/Organization/<number>`. Set `organization` to the number. A board puts a meeting there with its agenda, often only a week before |
+| `oparl` | OParl, the open standard of council information systems in Germany | Find the town's address in the [list of OParl servers](https://dev.oparl.org/api/endpoints) and set `system_url` to it. A server for several towns needs `body`, the name of one (the error names them). Asked for are the meetings changed in the last 12 months (`changed_months`): some servers are slow or give 10 meetings a page, so the first run can take minutes. A smaller number makes it shorter. Since an older meeting may still be on, nothing is deleted from a mirror calendar with such a source |
 | `ics_feed` | Municode Meetings (CivicPlus) | The meeting calendar is at `https://<client>.municodemeetings.com/calendar`. Set `feed_url = "https://<client>.municodemeetings.com/calendar/ical/%2A/calendar.ics"`. The feed has no end times, and its entries do not get the category "Public meeting". Some towns have only a table on that page and no feed. |
 
 **Repeating events in `ics_feed`.** A series is expanded in its own time zone inside today and
@@ -213,7 +217,7 @@ venue = "location.name"             # a path with dots; "places.0.name" = the fi
 ```
 
 The other fields are `all_day`, `address`, `description`, `category`, `url`, `status`, `cancelled`,
-`cost`, `organizer` and `registration_url`. Dates may be ISO text, seconds or milliseconds since
+`cost`, `organizer`, `ages` and `registration_url`. Dates may be ISO text, seconds or milliseconds since
 1970, or readable text with a year. A start at midnight without an end, or with an end at midnight
 or 23:59, is an all-day entry. Do not map fields with a person's name, phone number or mail address.
 If the log says `duplicate_ids`, the id is not unique per day: write `id = ["event_id", "event_date"]`.
@@ -493,7 +497,15 @@ commented example with the usual settings; the tables below have all of them.
 |---|---|
 | `exclude_title`, `exclude_category` | An event that matches one of them is left out |
 | `only_title`, `only_category`, `only_venue` | Only events that match one of them are taken; `only_venue` looks at the place and the address (one branch of a library). With a list in the calendar and one in the source, an event must match both. An event without a category does not pass `only_category` |
-| `include_title` | An event that matches is taken whatever the title and category filters say (not `only_venue`) |
+| `only_times` | Only events that start at these times: `['sat-sun', 'mon-fri 17:00-24:00']` = the weekend, and after work. Days are `mon` to `sun`. The times are those of the calendar's `timezone`, the end is not included. Of an event over several days each day counts by itself. An event without a time is taken when its day is named |
+| `only_age`, `exclude_age` | Regexes on whom the event is for, as the source says it ("Children, Families"). An event without that does not pass `only_age`. Every site has its own words (one library says "Young Reader"): run once without the filter and look at the line `Ages:` or `For:` of the entries. Read from `librarycalendar_json`, `communico`, `bibliocommons`, `libcal`, `localist`, `jsonld_sitemap`, `jsonld_page` (`typicalAgeRange`) and `json_feed` (field `ages`) |
+| `only_free` | true: only events that the source calls free (or whose price is 0). An event without a word about its price is left out, so set it at a source that gives prices |
+| `exclude_paid` | true: events with a price are left out. One without a word about its price, or where it depends ("free for members", a donation), is taken |
+| `include_title` | An event that matches is taken whatever the title and category filters say (not the filters on place, time, ages and price) |
+
+A filter never deletes: an entry that is in the calendar stays when you add a filter. When an event that has an
+entry moves out of the filters on place, time, ages or price (a concert is put off to the afternoon), its entry is
+still kept current. In a mirror calendar the entry is deleted in both cases.
 
 ### `[[calendar.source]]`
 
@@ -525,6 +537,10 @@ it is short enough again.
 | `libcal` | `base_url`, `calendar_id` (all), `days_ahead` (60), `max_pages` (20 pages of 48) |
 | `assabet` | `client`, `days_ahead` (60), `max_feed_bytes` (5 MiB) |
 | `recdesk` | `client`, `event_types` (`['P']`), `days_ahead` (60) |
+| `myrec` | `client`, `days_ahead` (60), `max_feed_bytes` (5 MiB) |
+| `mobilize` | `organization` (a number), `days_ahead` (60), `max_pages` (10 pages of 100), `use_description` (true), `max_feed_bytes` (5 MiB) |
+| `boardbook` | `organization` (a number), `max_feed_bytes` (5 MiB) |
+| `oparl` | `system_url`, `body` (needed when the server has several), `changed_months` (12), `max_pages` (200), `page_max_age_hours` (12), `max_feed_bytes` (5 MiB) |
 | `apptegy` | `organization` (a number), `website` (link of the entries), `days_ahead` (120), `times_are_local` (false: the offset the site sends counts; true takes the clock time in the calendar's zone), `max_pages` (20 pages of 20) |
 | `mlb_schedule`, `nhl_schedule` | `team`, `show_scores` (false: true adds the result to the title of a finished game; for games of the last days set the calendar's `past_days`), `days_ahead` (`mlb_schedule`), `max_feed_bytes` (5 MiB) |
 | `jsonld_page` | `page_url`, `page_max_age_hours` (3), `max_events_per_page` (200), `max_page_bytes`, `use_offers`, `use_description` (as for `jsonld_sitemap`) |
@@ -588,9 +604,22 @@ stdout. Point your monitoring at `level=warn` and `level=crit`.
 
 No server? See "A calendar in a file".
 
-Used with [Radicale](https://radicale.org/) 3. towncal uses plain CalDAV (PROPFIND, MKCALENDAR,
-PROPPATCH, REPORT calendar-query, PUT with If-Match / If-None-Match), so other servers should work;
-reports are welcome (`CONTRIBUTING.md`).
+Tested with a user `alice` and a calendar `mytown` (December 2026):
+
+| Server | `caldav_url` | `collection` |
+|---|---|---|
+| [Radicale](https://radicale.org/) 3.9 | `http://127.0.0.1:5232` | `/alice/mytown/` |
+| [Nextcloud](https://nextcloud.com/) 35 | `https://cloud.example.org/remote.php/dav` | `/calendars/alice/mytown/` |
+| [Baïkal](https://sabre.io/baikal/) 0.13 | `https://dav.example.org/dav.php` | `/calendars/alice/mytown/` |
+| [Xandikos](https://www.xandikos.org/) 0.4 | `http://127.0.0.1:8080` | `/alice/calendars/mytown/` |
+
+`towncal provision` makes the calendar. On Nextcloud use an app password (Settings, Security), which also works when
+the account has a second factor. Set Baïkal's "WebDAV authentication type" to "Basic" (its default is "Digest", which towncal
+does not know). Xandikos asks for no password itself: keep it on 127.0.0.1 or behind a web server that does.
+
+towncal uses plain CalDAV (PROPFIND, MKCALENDAR, PROPPATCH, REPORT calendar-query, PUT with If-Match /
+If-None-Match, and DELETE for `mirror_delete` only), so other servers should work. `tests/test_own_server.py` tries yours: it
+makes a calendar of its own there and removes it. Reports are welcome (`CONTRIBUTING.md`).
 
 ## Tests
 

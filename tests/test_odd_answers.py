@@ -278,6 +278,31 @@ class TestPageThatFails(unittest.TestCase):
             self.assertEqual([(n, e.status) for e, n in asked], [(1, status)] * 5)
             self.assertEqual(p.get("y", back_off=True), ("y", 1))
 
+    def test_a_page_that_only_adds_text_waits_when_it_is_gone(self):
+        """No delete hangs on it (gone_waits). It stays "gone" while it waits, so that its old text does not come and go."""
+        for status in (404, 410):
+            p = Page()
+            p.get("x")
+            asked = [p.get(({"status": status}, ""), back_off=True, gone_waits=True) for _n in range(32)]
+            self.assertEqual({e.status for e, _n in asked}, {status})
+            self.assertEqual([k for k, (_e, n) in enumerate(asked) if n], [0, 1, 3, 7, 15, 31])
+            self.assertEqual(sum(not e.told for e, _n in asked), 1)
+            late = next(n for n in range(1, 40) if p.get("y", back_off=True, gone_waits=True)[0] == "y")
+            self.assertLessEqual(late, 24)
+            self.assertEqual(p.get(({"status": status}, ""), back_off=True, gone_waits=True)[1], 1)       # from the beginning
+            self.assertEqual(p.get("z", back_off=True, gone_waits=True), ("z", 1))
+
+    def test_gone_after_another_fault_and_back(self):
+        """What the page answered last is what it is while it waits."""
+        p = Page()
+        p.get("x")
+        for fault, status in ((self.SHORT, None), (({"status": 404}, ""), 404), (self.SHORT, None)):
+            while not (got := p.get(fault, back_off=True, gone_waits=True))[1]:
+                pass
+            self.assertEqual(got[0].status, status)
+            err, n = p.get(fault, hours=0.01, back_off=True, gone_waits=True)
+            self.assertEqual((err.status, n), (status, 0))
+
     def test_a_page_that_comes_back(self):
         """It is read by itself, after no longer than the fault has lasted and one run, and never over a day later;
         the next fault begins at the beginning."""
@@ -704,7 +729,9 @@ class TestPacked(unittest.TestCase):
                 p.robots = robots
                 p.f.robots.clear()                   # the next run
                 err, n = p.get("x", hours=30)
-                self.assertEqual((str(err), n), ("robots.txt disallows " + URL, 0))
+                self.assertTrue(str(err).startswith("robots.txt disallows " + URL), err)
+                self.assertEqual(n, 0)
+                self.assertEqual("the rules of its copy from 20" in str(err), robots is fault, err)
 
     def test_noise_that_an_older_version_kept(self):
         """It is still no "no rules", also while that copy is fresh."""

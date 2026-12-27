@@ -85,7 +85,7 @@ import xml.parsers.expat
 import zlib
 from zoneinfo import ZoneInfo
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 PROJECT_URL = "https://github.com/philymaniz/towncal"  # goes into the User-Agent
 DEFAULT_USER_AGENT = "towncal/%s" % VERSION + (" (+%s)" % PROJECT_URL if PROJECT_URL else "")
 # Kept from the tool towncal grew out of, so that calendars written by it stay recognised:
@@ -428,6 +428,9 @@ class Occ:
     feed_uid: str = ""                 # ics_feed with keep_uids: the feed's own UID kept as the entry UID
     alarms: list = dataclasses.field(default_factory=list)   # ics_feed keep_alarms: relative TRIGGERs
     legacy_key: str = ""               # older key form of the same occurrence (migration)
+    ages: str = ""                     # these three are for the filters only: whom the event is for, what the
+    price: str = ""                    # source says about its price beside cost, and that the page which names
+    page_failed: bool = False          # the place could not be read
 
 
 MAX_SPAN_DAYS = 31
@@ -589,6 +592,7 @@ class Robots:
         """text: the robots.txt body ('' = no rules); user_agent: our User-Agent header."""
         groups, current, naming = {}, [], False
         self.sitemaps = []
+        self.old = ""                    # said beside a refusal when these are the rules of an old copy
         for line in text[:ROBOTS_MAX_CHARS].lstrip("\ufeff").splitlines():
             key, sep, value = line.split("#", 1)[0].partition(":")
             if not sep:
@@ -821,7 +825,7 @@ class Fetcher:
         ck = (host, bool(unavailable_ok))
         if ck in self.robots:
             return self.robots[ck]
-        rurl = "%s://%s/robots.txt" % (p.scheme, p.netloc)
+        rurl, old = "%s://%s/robots.txt" % (p.scheme, p.netloc), ""
         try:
             seen = len(self.used)
             body = self._get(rurl, max_age=86400, host=host, delay=self.min_delay, soft=unavailable_ok)
@@ -835,11 +839,15 @@ class Fetcher:
                 text = ""
             elif unavailable_ok and (e.status is None or e.status >= 500 or e.status < 300):
                 text = self.last_copy(rurl) or ""        # source option robots_unavailable_ok
+                read = (self._load(rurl)[0] or {}).get("fetched", 0)
+                old = " (the rules of its copy%s: it cannot be read now)" % (
+                    time.strftime(" from %Y-%m-%d", time.localtime(read)) if read else "")
             else:
                 raise FetchError("robots.txt of %s unavailable (%s): not fetching%s" % (
                     host, e, "" if e.status is None or e.status >= 300 else
                     " (robots_unavailable_ok = true in the source reads it without those rules)"))
         self.robots[ck] = Robots(text, self.ua)
+        self.robots[ck].old = old
         return self.robots[ck]
 
     def check_url(self, url, resolve=True):
@@ -860,17 +868,18 @@ class Fetcher:
                              "in [global] permits it" % (host, ", ".join(bad[:3])))
 
     def get(self, url, max_age=0, stale_before=None, max_bytes=None, data=None, api_key="",
-            robots_disallow_ok=False, wanted=None, back_off=False):
+            robots_disallow_ok=False, wanted=None, back_off=False, gone_waits=False):
         """Body of URL as text. max_age: seconds a cached copy is used without asking the server;
         stale_before: epoch seconds, a cached copy fetched before it is not fresh (sitemap lastmod);
         max_bytes: FetchError for a longer body, which is not kept either;
-        data: a JSON text to POST (some calendars answer only a POST; cached by URL and data);
+        data: a JSON text or form fields to POST (some calendars answer only a POST; cached by URL and data);
         api_key: sent as X-Api-Key header, never logged and never part of the cache;
         robots_disallow_ok: a Disallow for this one address is not applied (the user wrote the address
         and asked for it); robots.txt is read all the same and its Crawl-delay kept;
         wanted(text): False for an answer that is another page than the wanted one (a maintenance page with
         status 200): FetchError, and the copy in the cache stays;
-        back_off: for one page of many, whose failure does not make the source back off: it does so itself."""
+        back_off: for one page of many, whose failure does not make the source back off: it does so itself;
+        gone_waits: with back_off, also when the page is gone (404, 410), for a page on which no delete hangs."""
         if self.deadline and self.clock() > self.deadline:
             raise FetchError("run deadline reached (run_deadline_minutes): %s not fetched" % url[:200])
         self.check_url(url, resolve=not self.offline)
@@ -879,10 +888,10 @@ class Fetcher:
         if not self.offline:             # offline nothing is asked of the site, there is only our own copy
             rp = self._robots(url, self.robots_unavailable_ok)
             if not robots_disallow_ok and not rp.allowed(url):
-                raise FetchError("robots.txt disallows %s" % url)
+                raise FetchError("robots.txt disallows %s%s" % (url, rp.old))
             delay = max(delay, rp.delay)
         body = self._get(url, max_age, host, delay, stale_before=stale_before, data=data, api_key=api_key,
-                         max_bytes=max_bytes, wanted=wanted, is_page=True, back_off=back_off)
+                         max_bytes=max_bytes, wanted=wanted, is_page=True, back_off=back_off, gone_waits=gone_waits)
         if max_bytes and len(body) > max_bytes:      # a copy from the cache: the limit may be a new one
             if self.offline:             # nothing was asked, nothing is noted
                 raise answer_too_long(None, len(body), url=url, limit=max_bytes)
@@ -961,7 +970,7 @@ class Fetcher:
         raise error
 
     def _get(self, url, max_age, host, delay, stale_before=None, soft=False, data=None, api_key="",
-             max_bytes=None, wanted=None, is_page=False, back_off=False):
+             max_bytes=None, wanted=None, is_page=False, back_off=False, gone_waits=False):
         """Polite GET (POST with data): cache, conditional request, per-host delay, Retry-After; offline
         only the cache. A failed request is retried (up to 3 tries); there is no fallback to a stale
         copy. soft: one try, and a 429/503 does not block the host (an optional robots.txt). An answer over
@@ -973,7 +982,8 @@ class Fetcher:
         refused, noted, and asked for no more often than a good one. After that, or without such a copy, it is
         taken when it came like that twice in this run, or three times in a row before it. back_off: a page that
         could not be had in this run is noted too, and asked for once, not three times, after page_wait. Not one that
-        is gone (404, 410), which can end in a delete, so its return must be seen at once; nor a request to wait.
+        is gone (404, 410), which can end in a delete, so its return must be seen at once (gone_waits: it cannot, so it waits
+        too, and still counts as gone while it does); nor a request to wait.
         A forced run asks before that time is over, once: a failure does not make the wait longer then, and
         "gone" is not believed before the time at which it would have been seen without force."""
         ck = url if data is None else url + "\n" + data         # cache key: a POST answer per body
@@ -1016,7 +1026,8 @@ class Fetcher:
         if early and failed.get("fetched", 0) >= self.forced_at:
             self.stats["cache_hits"] += 1
             self._refuse(ck, FetchError("not asked again before %s: %s" % (
-                time.strftime("%Y-%m-%d %H:%M", time.localtime(failed["fetched"] + wait)), failed.get("why"))),
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(failed["fetched"] + wait)), failed.get("why")),
+                failed.get("gone") if gone_waits else None),
                 failed, beside="\nfail")
         blocked = self.hosts.get(host, {}).get("blocked_until", 0)
         if now < blocked <= now + RETRY_AFTER_MAX_S:             # a later one was noted by a clock that was wrong
@@ -1027,7 +1038,7 @@ class Fetcher:
         if api_key:
             headers[API_KEY_HEADER] = api_key
         if data is not None:
-            headers["Content-Type"] = "application/json; charset=utf-8"
+            headers["Content-Type"] = "application/json; charset=utf-8" if data[:1] in "{[" else "application/x-www-form-urlencoded"
             extra = (data.encode(),)
         # which answer "not modified" would mean: the long one, when it has an ETag, else the copy
         by_big = bool(big and (big.get("etag") or big.get("last_modified")))
@@ -1107,14 +1118,15 @@ class Fetcher:
                     self.sleep(5 * 2 ** attempt)
                 continue
             err = FetchError("status %d for %s" % (status, url), status)
-            if status in (404, 410):
+            if status in (404, 410) and not (back_off and gone_waits):
                 if early:
                     err.status = None        # not "gone" yet: no event leaves the calendar sooner than without force
                 raise err
             break
         if back_off:
+            gone = {"gone": err.status} if err.status in (404, 410) else {}
             self._refuse(ck, err, failed, beside="\nfail", fetched=self.clock(), why=str(err),
-                         fails=(failed or {}).get("fails", 0) + (not early))
+                         fails=(failed or {}).get("fails", 0) + (not early), **gone)
         raise err
 
 
@@ -1154,6 +1166,7 @@ class Ctx:
     no_end: bool = False                 # the unread "page" is an iCalendar feed without its END:VCALENDAR
     unread: int = 0                      # pages that could not be read, so what they list may still be on
     gone: int = 0                        # listed event pages that answer 404 or 410: seen, but no items any more
+    recent: bool = False                 # only what was changed lately was asked for: a missing event may still be on
     capped: bool = False                 # stopped at max_pages or max_events_per_page: a partial read
 
     def bad(self, error):
@@ -1169,11 +1182,12 @@ def page_or_copy(src, ctx, url, counts=True, **kw):
     """(text, error) of one page of many: when the site cannot give it now (5xx, 429, no answer, the run's
     deadline) the text of the last good copy, so that a passing fault does not take details or events away.
     The text is None when there is no copy, or when the page is gone (404, 410). counts: False for a page
-    that only adds text to an event of a list: what is on is known without it."""
+    that only adds text to an event of a list: what is on is known without it, so when it is gone it waits like
+    one that fails, and its last copy is used."""
     try:
-        return ctx.fetcher.get(url, back_off=True, **kw), None
+        return ctx.fetcher.get(url, back_off=True, gone_waits=not counts, **kw), None
     except FetchError as e:
-        text = None if e.status in (404, 410) else ctx.fetcher.last_copy(url, kw.get("max_bytes"))
+        text = None if counts and e.status in (404, 410) else ctx.fetcher.last_copy(url, kw.get("max_bytes"))
         if counts and text is None and e.status not in (404, 410):
             ctx.unread += 1
         if ctx.log and not e.told:
@@ -1304,10 +1318,12 @@ def fetch_civicplus(src, ctx):
         loc = ", ".join(x for x in (_itemprop(li, "addressLocality"),
                                      " ".join(x for x in (_itemprop(li, "addressRegion"),
                                                           _itemprop(li, "postalCode")) if x)) if x)
+        page_failed = False
         if src.get("detail_pages", True):
             dpage, _err = page_or_copy(src, ctx, detail_url, counts=False, max_age=detail_age,
                                        wanted=functools.partial(_is_event_page, title),
                                        max_bytes=int(src.get("max_page_bytes", MAX_HTML_BYTES)))
+            page_failed = dpage is None
             if dpage is not None:
                 dv, da, dd = civicplus_detail(dpage)
                 venue, address, desc = dv or venue, da, dd or desc
@@ -1317,7 +1333,7 @@ def fetch_civicplus(src, ctx):
             address = loc
         fields = dict(venue=venue, address=address, description=desc, source_url=detail_url,
                       website=src.get("website", ""), organizer=src.get("organizer", ""),
-                      category=category, status=status_from_text(title) or "CONFIRMED")
+                      category=category, status=status_from_text(title) or "CONFIRMED", page_failed=page_failed)
         try:
             if all_day:
                 d1, d2 = s, (e or s)
@@ -1640,13 +1656,18 @@ def _jsonld_event(src, ctx, url, ev, tag=""):
         lo, hi = o.get("lowPrice") or o.get("price"), o.get("highPrice")
         if lo:
             cost = "$%s" % lo + (" - $%s" % hi if hi and hi != lo else "")
+    offers = ev.get("offers") if isinstance(ev.get("offers"), list) else [ev.get("offers")]
+    price = "Free" if str(ev.get("isAccessibleForFree")).lower() in ("true", "http://schema.org/true", "https://schema.org/true") \
+        else " - ".join("$%s" % o[k] for o in offers if isinstance(o, dict) for k in ("price", "lowPrice", "highPrice")
+                        if isinstance(o.get(k), (str, int, float)) and str(o[k]).strip())
     own = ev.get("url") if isinstance(ev.get("url"), str) and ev.get("url").strip() else None
     ident = own or (ev.get("@id") if isinstance(ev.get("@id"), str) and ev.get("@id").strip() else None) or url
     tag = "" if ident != url else tag    # several events on a page without url/@id
     website = safe_url(urllib.parse.urljoin(url, own)) if own else url
     fields = dict(venue=(loc.get("name") or "").strip(), address=address,
                   description=desc_raw if src.get("use_description", True) else "",
-                  cost=cost, website=website or url, organizer=src.get("organizer", ""), source_url=url,
+                  cost=cost, price=price, ages=ev["typicalAgeRange"] if isinstance(ev.get("typicalAgeRange"), str) else "",
+                  website=website or url, organizer=src.get("organizer", ""), source_url=url,
                   status=status if status != "CONFIRMED" else (status_from_text(title) or "CONFIRMED"),
                   notes=notes)
     key = "%s:%s" % (src["id"], norm_ident(ident, url)) + ("~" + tag if tag else "")
@@ -1805,7 +1826,7 @@ def _library_event(src, ctx, ev, types):
     fields = dict(venue=venue, address=address, description=html_to_text(ev.get("description", "")),
                   registration=reg, registration_url=ev.get("url", "") if reg else "",
                   website=ev.get("url", ""), organizer=src.get("organizer", ""),
-                  source_url=ev.get("url", ""), category=", ".join(sorted(types)), notes=notes,
+                  source_url=ev.get("url", ""), category=", ".join(sorted(types)), notes=notes, ages=ages,
                   status=status_from_text(title) or "CONFIRMED")
     key = "%s:%s" % (src["id"], ev.get("id") or ev.get("uuid"))
     title = re.sub(r"^\(FULL\)\s*", "", title)
@@ -2602,7 +2623,7 @@ def _communico_event(src, ctx, base, ev):
                       description="\n\n".join(dict.fromkeys(x for x in texts if x)),
                       category=", ".join(x for x in ev.get("tagsArray") or [] if x),
                       venue=" - ".join(x for x in (html.unescape(ev.get("location") or ""), room) if x),
-                      address=src.get("address", ""), source_url=page,
+                      address=src.get("address", ""), source_url=page, ages=ages,
                       registration="See the event page" if reg else "",
                       registration_url=(web_link(ev.get("reg_url"), base) or page) if reg else "",
                       notes=(["Ages: %s." % ages] if ages else []) + (["Changed: %s" % reason] if reason else []))
@@ -2636,6 +2657,8 @@ def _localist_event(src, ctx, ev):
     if not venue and ev.get("experience") == "virtual":
         venue = "Online"
     tickets = web_link(ev.get("ticket_url"))
+    ages = ", ".join(v for k, v in kinds.items() if "audience" in k)
+
     def instance(inst):
         """The entry of one day of the event."""
         inst = inst["event_instance"]
@@ -2648,7 +2671,7 @@ def _localist_event(src, ctx, ev):
                           address=ev.get("address") or "", cost=html_to_text(ev.get("ticket_cost") or "") or
                           ("Free" if ev.get("free") else ""), registration="See the link" if tickets else "",
                           registration_url=tickets, website=web_link(ev.get("url")),
-                          source_url=ev.get("localist_url"))
+                          source_url=ev.get("localist_url"), ages=ages)
 
     out = []
     for inst in ev["event_instances"]:
@@ -2786,7 +2809,7 @@ def _bibliocommons_event(src, ctx, ev, known):
                       address=join_place("%s %s" % (a.get("number") or "", a.get("street") or ""), a.get("city"),
                                          "%s %s" % (a.get("state") or "", a.get("zip") or "")),
                       registration="See the event page" if reg else "", registration_url=page if reg else "",
-                      source_url=page, notes=["Ages: %s." % ages] if ages else [])
+                      source_url=page, ages=ages, notes=["Ages: %s." % ages] if ages else [])
 
 
 def fetch_revize(src, ctx):
@@ -2908,7 +2931,7 @@ def _libcal_event(src, ctx, last, ev):
     return event_occs(src, ctx, ev["id"], ev["title"], start, end, match=", ".join(x for x in (ages, ev.get("calendar")) if x),
                       description=html_to_text(ev.get("description") or ""), category=ev.get("categories") or "",
                       venue=place or ("Online" if ev.get("online_event") else ""), source_url=web_link(ev.get("url"), src["base_url"]),
-                      notes=["For: " + ages] if ages else [])
+                      ages=ages, notes=["For: " + ages] if ages else [])
 
 
 _MONTH_PATHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november",
@@ -3197,7 +3220,7 @@ def unique_keys(src, ctx, occs):
 
 
 JSON_FIELDS = ("id", "title", "start", "end", "all_day", "venue", "address", "description", "category", "url",
-               "status", "cancelled", "cost", "organizer", "registration_url")
+               "status", "cancelled", "cost", "organizer", "registration_url", "ages")
 
 
 def json_path(value, path):
@@ -3285,6 +3308,7 @@ def _json_event(src, ctx, url, item):
                       status="CANCELLED" if any(map(is_yes, raw("cancelled"))) else status_of(title, text("status")),
                       category=text("category"), venue=text("venue"), address=text("address"), cost=text("cost"),
                       organizer=text("organizer"), registration="See the link" if book else "", registration_url=book,
+                      ages=text("ages"), notes=["Ages: %s." % text("ages")] if text("ages") else [],
                       source_url=(link if link != url else "") or src.get("site_url", ""))
 
 
@@ -3401,6 +3425,202 @@ def check_general(s):
         raise ValueError(where + "items must be a path")
 
 
+# ----------------------------------------------------------------------------------------------
+# OParl (councils in Germany), BoardBook (school boards), MyRec (town recreation), Mobilize
+_SITZUNG = re.compile(r"(?i)(?:\d+\. *)?(?:(?:\u00f6ffentliche|nicht\u00f6ffentliche|ordentliche|au\u00dferordentliche|gemeinsame) +)*"
+                      r"\w*sitzung(?= *$| *[|(,:]| - | wurde\b| entf| f\u00e4llt\b)")
+
+
+def _oparl_url(url, base):
+    """A link of an OParl answer, to be asked in turn: on the same host, https when the first address was,
+    and with the "+" of a time zone escaped (else a server reads a blank and forgets the filter)."""
+    p = urllib.parse.urlsplit(same_host(str(url), base))
+    return urllib.parse.urlunsplit((urllib.parse.urlsplit(base).scheme, p.netloc, p.path, p.query.replace("+", "%2B"), ""))
+
+
+def fetch_oparl(src, ctx):
+    """Adapter for OParl 1.0 and 1.1, the open standard of council information systems in Germany: system ->
+    body (a town) -> its meetings that were changed in the last changed_months, paged -> Occ list."""
+    base, day = src["system_url"], 86400
+    system = fetch_json(src, ctx, base, max_age=day)
+    if not isinstance(system, dict) or not system.get("body"):
+        raise SourceError("answer is no OParl system (no 'body')")
+    found = fetch_json(src, ctx, _oparl_url(system["body"], base), max_age=day)
+    bodies = [b for b in (found.get("data") if isinstance(found, dict) else None) or [] if isinstance(b, dict) and b.get("meeting")]
+    want = str(src.get("body", "")).casefold()
+    take = [b for b in bodies if not want or want in (str(b.get(k, "")).casefold() for k in ("name", "shortName", "id"))]
+    if len(take) != 1:
+        raise SourceError("set body to one of the towns of this server: %s" % log_safe(
+            ", ".join(str(b.get("name")) for b in bodies)[:600]))
+    ctx.recent = True
+    back = ctx.today.year * 12 + ctx.today.month - 1 - int(src.get("changed_months", 12))
+    url = _oparl_url(take[0]["meeting"], base)
+    url += "%smodified_since=%04d-%02d-01T00:00:00%%2B00:00" % ("&" if "?" in url else "?", back // 12, back % 12 + 1)
+    pages, items, names = int(src.get("max_pages", 200)), {}, {}
+    for _n in range(pages):
+        data = fetch_json(src, ctx, url, max_age=int(src.get("page_max_age_hours", 12)) * 3600)
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            raise SourceError("answer has no list of meetings")
+        items.update((str(m.get("id") if isinstance(m, dict) else m), m) for m in data["data"])
+        after = (data.get("links") or {}).get("next")
+        if not after or _oparl_url(after, base) == url:
+            break
+        url = _oparl_url(after, base)
+    else:
+        page_cap(src, ctx, pages)
+
+    def committee(link):
+        """The name of the committee behind a link ('' when it cannot be read)."""
+        if link not in names:
+            text, _err = page_or_copy(src, ctx, _oparl_url(link, base), counts=False, max_age=14 * day)      # well before prune
+            try:
+                names[link] = clean_title(json.loads(text or "{}").get("name"))
+            except BAD_ITEM:
+                names[link] = ""
+        return names[link]
+
+    site = take[0].get("website") or system.get("website") or ""
+    return each_item(src, ctx, items.values(), lambda m: _oparl_meeting(src, ctx, clean_title(take[0].get("name")), site, committee, m))
+
+
+def _oparl_meeting(src, ctx, town, site, committee, m):
+    """One OParl meeting. Some towns call every meeting "Sitzung": those get the name of the committee."""
+    if m.get("deleted") or not m.get("start"):
+        return []
+    start, end = (dt.datetime.fromisoformat(m[k]) if m.get(k) else None for k in ("start", "end"))
+    if start.time() == dt.time():
+        start, end = start.date(), None
+    elif end and end <= start:           # "until 00:00" = not known
+        end = None
+    day = start.astimezone(ctx.tz).date() if isinstance(start, dt.datetime) and start.tzinfo else start
+    if not ctx.today <= (day.date() if isinstance(day, dt.datetime) else day) <= ctx.horizon:
+        return []                        # before a committee is asked for
+    name = clean_title(m.get("name")).split(" | ")[0].strip()
+    title = name
+    if not name or _SITZUNG.match(name):
+        who = ", ".join(x for x in map(committee, [x for x in m.get("organization") or [] if isinstance(x, str)][:5]) if x) or \
+            "%s: Sitzung" % town         # a committee that is not public
+        title = who + (" (%s)" % name if name.lower() not in ("", "sitzung") else "")
+    said = "%s %s" % (m.get("name") or "", m.get("meetingState") or "")
+    status = "CANCELLED" if m.get("cancelled") is True or re.search(r"(?i)\babgesagt\b|\bentf\u00e4llt\b|\bf\u00e4llt aus\b", said) else \
+        "POSTPONED" if re.search(r"(?i)\bverschoben\b", said) else ""
+    loc = m.get("location") if isinstance(m.get("location"), dict) else {}
+    return event_occs(src, ctx, m["id"], title, start, end, status=status, category=MEETING,
+                      venue=loc.get("room") or loc.get("description") or "",
+                      address=join_place(loc.get("streetAddress"), "%s %s" % (loc.get("postalCode") or "", loc.get("locality") or "")),
+                      source_url=safe_url(str(site)) or m["id"])
+
+
+_BOARD_WHEN = re.compile(r"([A-Z][a-z]+ \d{1,2}, \d{4})(?: (?:at )?(\d{1,2}:\d\d [AP]M))?(?: [^-]{1,100})? - (.+)")
+
+
+def fetch_boardbook(src, ctx):
+    """Adapter for BoardBook Premier (school boards): the public page of an organization, one table with
+    all its meetings -> Occ list."""
+    url = "https://meetings.boardbook.org/Public/Organization/%d" % src["organization"]
+    page = ctx.fetcher.get(url, max_bytes=int(src.get("max_feed_bytes", ICS_MAX_BYTES)))
+    title = re.search(r"<title>([^<]{1,300})", page)
+    name = re.fullmatch(r"(.+?)(?: Public View)? ?- ?BoardBook.*", clean_title(title[1]) if title else "")
+    if "Meeting Location" not in page or not name:
+        raise SourceError("meeting list layout not recognised in %s (is the number of the organization right?)" % url)
+    who = clean_title(name[1])
+
+    def parse(row):
+        """One row: the date and the title, the kind, the place, the link of the agenda."""
+        cells = [html_to_text(x) for x in _between(row, "<div", "</div>")]
+        m = next((m for m in (_BOARD_WHEN.search(re.sub(r"\s+", " ", x)) for x in cells) if m), None)
+        ident = re.search(r"[?&;]meeting=(\d+)", row) or re.search(r"location\d+-(\d+)-", row)
+        if not m or not ident:
+            raise ValueError("meeting without a date or number")
+        day = dt.datetime.strptime(m[1], "%B %d, %Y").date()
+        place = [html_to_text(x[1]) for x in re.finditer(r"id='location[\d-]+(?:description|line\d|csz)'>([^<]{0,300})<", row)]
+        kind = re.search(r"Meeting Type:\s*</b>\s*([^<]{1,80})", row)
+        return event_occs(src, ctx, ident[1], "%s: %s" % (who, m[3]), dt.datetime.combine(day, clock_time(m[2])) if m[2] else day,
+                          status=status_from_text(html_to_text(row)), category=MEETING, match=kind[1].strip() if kind else "",
+                          venue=place[0] if place else "", address=join_place(*place[1:]),
+                          source_url="https://meetings.boardbook.org/Public/Agenda/%d?meeting=%s" % (src["organization"], ident[1])
+                          if "meeting=" in row else url)
+
+    return unique_keys(src, ctx, each_item(src, ctx, [x.split("</tr>")[0] for x in page.split("row-for-board")[1:]], parse))
+
+
+def fetch_myrec(src, ctx):
+    """Adapter for MyRec (town recreation departments): the call of the calendar page -> Occ list. Taken are
+    the programs; the bookings of halls and fields have no link and can name private people."""
+    base = "https://%s.myrec.com/info" % src["client"]
+    ask = {"SearchBy": 1, "FacilityID": 0, "AreaID": 0, "FacilityTypeID": 0, "AllowViewAll": "false", "ShowFacilities": "false",
+           "EventType": "", "Debug": "false", "start": ctx.today, "end": last_day(src, ctx, 60) + dt.timedelta(days=1)}
+    items = fetch_json(src, ctx, base + "/calendar/CalWebService.asmx/GetCalendarPublic", data=urllib.parse.urlencode(ask))
+    if not isinstance(items, list):
+        raise SourceError("answer has no list of events")
+    skipped = []
+
+    def number(ev):
+        """The match of the program number in the link of a row, or None."""
+        return re.search(r"/program_details\.aspx\?ProgramID=(\d+)", str(ev.get("url") or "")) if isinstance(ev, dict) else None
+
+    def parse(ev):
+        """One date of a program. The "id" is only the number of the row: the program and the start
+        name it (a program can be there more than once on a day)."""
+        program = number(ev)
+        if not program:
+            skipped.append(ev)
+            return []
+        start, end = (dt.datetime.strptime(ev[k], "%m/%d/%Y %I:%M:%S %p") if ev.get(k) else None for k in ("start", "end"))
+        ident = "%s-%s" % (program[1], start.strftime("%Y%m%d-%H%M"))
+        if str(ev.get("allDay")).lower() == "true":
+            start, end = start.date(), None
+        return event_occs(src, ctx, ident, str(ev["title"]).replace("\\'", "'").replace('\\"', '"'), start,
+                          end if end and not isinstance(start, dt.datetime) or end and end > start else None, category="Recreation",
+                          source_url="%s/activities/program_details.aspx?ProgramID=%s" % (base, program[1]))
+
+    out = unique_keys(src, ctx, each_item(src, ctx, items, parse))
+    if skipped and ctx.log:
+        ctx.log("info", "myrec_skipped source=%s bookings=%d (halls and fields, never taken)" % (src["id"], len(skipped)))
+    return out
+
+
+def fetch_mobilize(src, ctx):
+    """Adapter for the public API of Mobilize (volunteer and civic events), one organization, paged -> Occ list."""
+    first, last = (int(dt.datetime.combine(d, dt.time(), ctx.tz).timestamp()) for d in (
+        ctx.today, last_day(src, ctx, 60) + dt.timedelta(days=1)))
+    url = "https://api.mobilize.us/v1/organizations/%d/events?timeslot_start=gte_%d&timeslot_start=lt_%d&per_page=100" % (
+        src["organization"], first, last)
+    pages, out = int(src.get("max_pages", 10)), []
+
+    def parse(ev):
+        """One event with its time slots; no contact, and of a private address the town only."""
+        if ev.get("visibility", "PUBLIC") != "PUBLIC":
+            return []
+        loc = ev.get("location") or {}
+        open_ = ev.get("address_visibility", "PUBLIC") == "PUBLIC"
+        got = []
+        for slot in ev.get("timeslots") or []:
+            start, end = (dt.datetime.fromtimestamp(slot[k], ctx.tz) if slot.get(k) else None for k in ("start_date", "end_date"))
+            if first <= slot["start_date"] < last:
+                got += event_occs(
+                    src, ctx, "%s-%s" % (ev["id"], slot["id"]), ev["title"], start, end, description=html_to_text(ev.get("description") or ""),
+                    category=str(ev.get("event_type") or "").replace("_", " ").capitalize(), match=names_of(ev.get("tags")),
+                    venue="Online" if ev.get("is_virtual") else (loc.get("venue") or "") if open_ else "",
+                    address=join_place(*(loc.get("address_lines") or [] if open_ else []), loc.get("locality"),
+                                       "%s %s" % (loc.get("region") or "", (loc.get("postal_code") or "") if open_ else "")),
+                    organizer=src.get("organizer") or (ev.get("sponsor") or {}).get("name") or "", registration="See the event page",
+                    registration_url=ev.get("browser_url"), source_url=ev.get("browser_url"))
+        return got
+
+    for _n in range(pages):
+        data = fetch_json(src, ctx, url)
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            raise SourceError("answer has no list of events")
+        out += each_item(src, ctx, data["data"], parse)
+        if not data.get("next"):
+            break
+        url = same_host(data["next"], url)
+    else:
+        page_cap(src, ctx, pages)
+    return unique_keys(src, ctx, out)
+
+
 ADAPTERS = {
     "civicplus_calendar": fetch_civicplus,
     "jsonld_sitemap": fetch_jsonld_sitemap,
@@ -3419,6 +3639,10 @@ ADAPTERS = {
     "libcal": fetch_libcal,
     "assabet": fetch_assabet,
     "recdesk": fetch_recdesk,
+    "myrec": fetch_myrec,
+    "mobilize": fetch_mobilize,
+    "oparl": fetch_oparl,
+    "boardbook": fetch_boardbook,
     "apptegy": fetch_apptegy,
     "mlb_schedule": fetch_mlb_schedule,
     "nhl_schedule": fetch_nhl_schedule,
@@ -3445,6 +3669,10 @@ REQUIRED_KEYS = {
     "libcal": ("base_url",),
     "assabet": ("client",),
     "recdesk": ("client",),
+    "myrec": ("client",),
+    "mobilize": ("organization",),
+    "oparl": ("system_url",),
+    "boardbook": ("organization",),
     "apptegy": ("organization",),
     "mlb_schedule": ("team",),
     "nhl_schedule": ("team",),
@@ -3455,7 +3683,41 @@ REQUIRED_KEYS = {
 # config values that become a part of a host name or address
 CLIENT_NAMES = {"client": re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*"), "webspace": re.compile(r"[A-Za-z0-9][\w-]*", re.A),
                 "cms_host": re.compile(r"[a-z0-9-]+\.revize\.com")}
-FILTER_KEYS = ("exclude_title", "include_title", "exclude_category", "only_title", "only_category", "only_venue")
+FILTER_KEYS = ("exclude_title", "include_title", "exclude_category", "only_title", "only_category", "only_venue",
+               "only_age", "exclude_age")
+_WEEK = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_TIMES_RULE = re.compile(r"(%s)(?:-(%s))?(?: +(\d\d?):(\d\d)-(\d\d?):(\d\d))?" % (("|".join(_WEEK),) * 2))
+_NUMBER = r"(?<![\d.,])\d+(?:[.,]\d{3})*(?:[.,]\d\d?)?(?!\d)"
+_MONEY = re.compile(r"(?i)(?:[$\u20ac\u00a3]|\b(?:usd|cad|aud|eur|gbp)\b) *(%s)|(%s)(?:,-{1,2})? *(?:[$\u20ac\u00a3]|(?:usd|cad|aud|eur|gbp|dollars?|euros?)\b)"
+                    % (_NUMBER, _NUMBER))
+_FREE = re.compile(r"(?i)(?<!not )(?<!-)\bfree\b(?! +(?:with|for +(?!all\b|every)|to +members|parking))|\bno (?:charge|cost|fee)\b")
+
+
+def times_rule(text):
+    """One entry of only_times -> (weekdays, first minute, end minute): "sat-sun" or "mon-fri 17:00-24:00".
+    ValueError when it is not one."""
+    m = _TIMES_RULE.fullmatch(text.strip().lower()) if isinstance(text, str) else None
+    if m:
+        a = _WEEK.index(m.group(1))
+        n = (_WEEK.index(m.group(2) or m.group(1)) - a) % 7
+        h1, m1, h2, m2 = (int(x) for x in m.groups("0")[2:])
+        start, end = (h1 * 60 + m1, h2 * 60 + m2) if m.group(3) else (0, 1440)
+        if max(m1, m2) < 60 and start < end <= 1440:
+            return {(a + i) % 7 for i in range(n + 1)}, start, end
+    raise ValueError("%r is not a time like \"sat-sun\" or \"mon-fri 17:00-24:00\" (days: %s; the end after the start, "
+                     "24:00 at the latest)" % (text, " ".join(_WEEK)))
+
+
+def price_kind(text):
+    """What a text about the price says: "free", "paid", or None when it does not say or it depends ("free for
+    members", "$0 - $20", a donation)."""
+    text = (text or "").strip()[:300]
+    found = re.findall(_NUMBER, text) if re.fullmatch(r"%s(?: *- *%s)?" % (_NUMBER, _NUMBER), text) else \
+        [a or b for a, b in _MONEY.findall(text)]
+    money = [any(c in "123456789" for c in x) for x in found]
+    if any(money):
+        return None if not all(money) or re.search(r"(?i)\bfree\b|donat|suggest|optional|pay what", text) else "paid"
+    return "free" if money or _FREE.search(text) else None
 
 
 # ----------------------------------------------------------------------------------------------
@@ -3471,7 +3733,11 @@ class Filters:
                             list(s.get("exclude_category", []))]
         # only_*: one list per level (calendar, source); each list that is there must match
         self.only = {k: [[re.compile(p) for p in x[k]] for x in (f, s) if x.get(k)]
-                     for k in ("only_title", "only_category", "only_venue")}
+                     for k in ("only_title", "only_category", "only_venue", "only_age")}
+        self.exclude_age = [re.compile(p) for x in (f, s) for p in x.get("exclude_age", [])]
+        self.times = [[times_rule(t) for t in x["only_times"]] for x in (f, s) if x.get("only_times")]
+        self.only_free = bool(f.get("only_free") or s.get("only_free"))
+        self.exclude_paid = bool(f.get("exclude_paid") or s.get("exclude_paid"))
 
     def _only(self, key, text):
         """True when every given only_ list of a kind has a pattern that matches the text."""
@@ -3480,6 +3746,21 @@ class Filters:
     def keep_place(self, venue, address=""):
         """True when the place (venue and address) passes only_venue."""
         return self._only("only_venue", ", ".join(x for x in (venue, address) if x))
+
+    def keep_time(self, day, start):
+        """True when the start is in one of the only_times of each level; without a time the day decides."""
+        now = None if start is None else start.hour * 60 + start.minute
+        return all(any(day.weekday() in days and (now is None or a <= now < b) for days, a, b in rules)
+                   for rules in self.times)
+
+    def keep_entry(self, o, has_entry=False):
+        """True when an Occ passes the filters on place, time, price and ages. has_entry: it is in the
+        calendar, so it passed before: a place that cannot be read now takes nothing away."""
+        if not (self.keep_place(o.venue, o.address) or has_entry and o.page_failed) or not self.keep_time(o.day, o.start) or \
+                not self._only("only_age", o.ages) or any(p.search(o.ages) for p in self.exclude_age):
+            return False
+        kind = price_kind(o.price or o.cost) if self.only_free or self.exclude_paid else None
+        return (kind == "free" or not self.only_free) and (kind != "paid" or not self.exclude_paid)
 
     def keep(self, title, category=""):
         """True when a title (and category) passes the filters; include_title wins over all others."""
@@ -4075,7 +4356,10 @@ class CalDAV:
             body = body.encode("utf-8")
         status, rh, data = self.transport(method, self.base + path, h, body, self.timeout)
         if status in (401, 403):
+            asks = rh.get("www-authenticate", "").lower()
             raise DavAuthError("%s %s -> %d: %s" % (method, path, status, (
+                "the server wants a Digest login, which towncal does not know: set the server to Basic (Ba\u00efkal: "
+                "\"WebDAV authentication type\")" if status == 401 and "digest" in asks and "basic" not in asks else
                 "the server refused the login, check caldav_user and the password" if status == 401 else
                 "the user may not use this address, check collection in the config and the user's rights on the server")))
         if status == 412:
@@ -4097,6 +4381,8 @@ class CalDAV:
         if status == 404:
             return None
         root = ET.fromstring(data)
+        if any(" 404 " in r.findtext("{DAV:}status", "") + " " for r in root.iter("{DAV:}response")):
+            return None                      # Xandikos says it inside of a 207
         res = {}
         for ps in root.iter("{DAV:}propstat"):
             st = ps.findtext("{DAV:}status", "")
@@ -4137,6 +4423,14 @@ class CalDAV:
                 '<d:set><d:prop>%s</d:prop></d:set></d:propertyupdate>') % self._prop_xml(p)
         self.req("PROPPATCH", path, body, {"Content-Type": "application/xml"}, ok=(207,))
 
+    def _below(self, path, href):
+        """The href of an item as a path below caldav_url, like path (the collection). A server names it from
+        its root, so with the part that caldav_url may have (Nextcloud's /remote.php/dav), or as a whole URL."""
+        if re.match(r"(?i)https?://", href.strip()):
+            href = urllib.parse.urlsplit(href.strip()).path
+        href, root = urllib.parse.unquote(href), urllib.parse.unquote(urllib.parse.urlsplit(self.base).path)
+        return href[len(root):] if not href.startswith(path) and href.startswith(root + path) else href
+
     def list_items(self, path):
         """REPORT all items of a collection: {href: (etag, ical text)}."""
         body = ('<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" '
@@ -4147,7 +4441,7 @@ class CalDAV:
         root = ET.fromstring(data)
         items = {}
         for r in root.iter("{DAV:}response"):
-            href = urllib.parse.unquote(r.findtext("{DAV:}href", ""))
+            href = self._below(path, r.findtext("{DAV:}href", ""))
             if href.rstrip("/") == path.rstrip("/"):
                 continue
             etag = r.findtext(".//{DAV:}getetag", "")
@@ -4597,6 +4891,15 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
     keep_from = today - dt.timedelta(days=int(cal.get("past_days", 0)))
     # per source: skip it while backing off, fetch and parse it, then record success or failure in the
     # state (failures back off exponentially, up to 24 h) and collect its occurrences
+    # an event that has an entry already is kept current when it moves out of the filters (a new time, a price),
+    # since nothing deletes the entry; a mirror calendar deletes it
+    entry_keys = {k for ex in existing.values() if not ex.day or ex.day >= keep_from for k in ex.keys}
+
+    def has_entry(o):
+        """Whether group_occs will find the entry of an Occ: not a past one, "s:1" and "s:1#0" are the same."""
+        return any(k in entry_keys or (k[:-2] if k.endswith("#0") else k + "#0") in entry_keys
+                   for k in (o.key, o.legacy_key) if k)
+
     occs, long_keys = [], set()          # long_keys: events that are listed but too long to be taken
     alert_after = int(g.get("source_alert_after", 4))
     if not cal["source"]:
@@ -4621,7 +4924,7 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
         fetcher.used.clear()
         fetcher.robots_unavailable_ok = bool(src.get("robots_unavailable_ok", False))
         try:
-            found = [o for o in ADAPTERS[src["type"]](src, ctx) if filt.keep_place(o.venue, o.address)]
+            found = [o for o in ADAPTERS[src["type"]](src, ctx) if has_entry(o) and not mirror or filt.keep_entry(o, has_entry(o))]
             cap = int(src.get("max_events", 2000))
             if len(found) > cap:
                 err = "too many events: %d > max_events %d (nothing taken from this source)" % (len(found), cap)
@@ -4686,6 +4989,8 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
         if ctx.unread:
             mirror_hold.append("source %s: %s" % (sid, "its feed has no END:VCALENDAR" if ctx.no_end else
                                                   "%d pages could not be read" % ctx.unread))
+        if ctx.recent:
+            mirror_hold.append("source %s lists only what was changed lately" % sid)
         if ctx.capped:
             mirror_hold.append("source %s stopped at its page or event limit" % sid)
         if ctx.parse_errors:
@@ -5009,6 +5314,16 @@ def check_filters(table, where):
                 re.compile(pat)
             except re.error as e:
                 raise ValueError("%s: %s has a bad regex %r: %s" % (where, k, pat, e))
+    if not isinstance(table.get("only_times", []), list):
+        raise ValueError("%s: only_times must be a list, e.g. only_times = ['sat-sun', 'mon-fri 17:00-24:00']" % where)
+    for text in table.get("only_times", []):
+        try:
+            times_rule(text)
+        except ValueError as e:
+            raise ValueError("%s: only_times: %s" % (where, e)) from None
+    for k in ("only_free", "exclude_paid"):
+        if not isinstance(table.get(k, False), bool):
+            raise ValueError("%s: %s must be true or false" % (where, k))
 
 
 def check_calendar_file(c, files):
@@ -5094,13 +5409,13 @@ def load_config(path):
                 if k in s and not (isinstance(s[k], str) and pat.fullmatch(s[k])):
                     raise ValueError("source %r: %s must be the plain name from the site's address "
                                      "(letters, digits, '-')" % (s["id"], k))
-            for k in ("sitemap_url", "feed_url", "base_url", "page_url", "url", "website", "site_url"):
+            for k in ("sitemap_url", "feed_url", "base_url", "page_url", "url", "website", "site_url", "system_url"):
                 if k in s and not (isinstance(s[k], str) and safe_url(fill_dates(s[k]) if k == "url" else s[k])):
                     raise ValueError("source %r: %s must be an http(s) URL with a host" % (s["id"], k))
             if s["type"] == "libcal" and type(s.get("calendar_id", 1)) is not int:
                 raise ValueError("source %r: calendar_id must be the calendar's number" % s["id"])
-            if s["type"] == "apptegy" and (type(s["organization"]) is not int or s["organization"] < 1):
-                raise ValueError("source %r: organization must be the school's number" % s["id"])
+            if "organization" in REQUIRED_KEYS[s["type"]] and (type(s["organization"]) is not int or s["organization"] < 1):
+                raise ValueError("source %r: organization must be its number, without quotes" % s["id"])
             if "robots_disallow_ok" in s and (s["type"] != "ics_feed" or not isinstance(s["robots_disallow_ok"], bool)):
                 raise ValueError("source %r: robots_disallow_ok is for ics_feed only, true or false" % s["id"])
             if s["type"] == "ics_feed" and not isinstance(s.get("times_are_local", False), bool):
@@ -5207,12 +5522,13 @@ _KNOWN_HOSTS = (
     ("libcal", r"([\w-]+)\.libcal\.com", "base_url", "https://%s.libcal.com"),
     ("assabet", r"([\w-]+)\.assabetinteractive\.com", "client", "%s"),
     ("recdesk", r"([\w-]+)\.recdesk\.com", "client", "%s"),
+    ("myrec", r"([\w-]+)\.myrec\.com", "client", "%s"),
     ("ics_feed", r"([\w-]+)\.municodemeetings\.com", "feed_url",
      "https://%s.municodemeetings.com/calendar/ical/%%2A/calendar.ics"),
     ("librarycalendar_json", r"([\w-]+)\.librarycalendar\.com", "feed_url",
      "https://%s.librarycalendar.com/events/feed/json"))
 _NO_CLIENTS = {"www", "gateway", "cdn", "webapi", "api", "api2", "static", "assets", "support", "help"}
-_MEETING_TYPES = ("legistar", "civicclerk", "escribe", "iqm2")
+_MEETING_TYPES = ("legistar", "civicclerk", "escribe", "iqm2", "oparl", "boardbook")
 _FIELD_NAMES = {                         # what the fields of a JSON event are often called
     "id": ("event_id", "eventid", "id", "objectid", "uid"),
     "title": ("title", "event_name", "eventname", "name", "summary", "event_title"),
@@ -5301,7 +5617,10 @@ def find_sources(url, page, get, today):
         return [("ics_feed", {"feed_url": url})]
     if text.startswith(("[", "{")):
         try:
-            return guess_json(url, json.loads(text))
+            data = json.loads(text)
+            if isinstance(data, dict) and re.match(r"https?://schema\.oparl\.org/.*/System$", str(data.get("type"))):
+                return [("oparl", {"system_url": url})]
+            return guess_json(url, data)
         except BAD_JSON:
             return []
     if re.match(r"(?s)(?:<\?xml.{0,3000}?)?<(?:rss|feed|rdf:RDF)\b", text):
@@ -5313,6 +5632,9 @@ def find_sources(url, page, get, today):
             m = re.fullmatch(pat, host_of(link))
             if m and m[1] not in _NO_CLIENTS and not re.search(r"cdn|static", m[1]):
                 out.append((typ, {key: value % m[1]}))
+    out += [("boardbook", {"organization": int(n)}) for n in dict.fromkeys(
+        m[1] for x, _t in [(url, "")] + links for m in [re.match(
+            r"(?i)https?://meetings\.boardbook\.org/Public/(?:Organization|Agenda)/(\d{1,9})(?:[/?#]|$)", x)] if m)][:2]
     low = page.lower()
     ics = [re.sub(r"(?i)^webcal:", "https:", html.unescape(x)) for x in
            re.findall(r"""(?i)["'](webcal:[^"'<>\s]{5,900})["']""", page)]
@@ -5383,8 +5705,8 @@ def toml_source(typ, keys, used=()):
         """A TOML value: a JSON text or number is one too, only DEL has to be escaped as well."""
         return json.dumps(x, ensure_ascii=False).replace("\x7f", "\\u007f")
 
-    name = keys.get("client") or host_of(keys.get("base_url") or keys.get("feed_url") or keys.get("url") or
-                                         keys.get("page_url") or keys.get("sitemap_url") or keys.get("website") or "")
+    name = keys.get("client") or (typ == "boardbook" and "%s %s" % (typ, keys["organization"])) or host_of(keys.get("base_url") or keys.get("feed_url") or keys.get("url") or
+                                         keys.get("page_url") or keys.get("sitemap_url") or keys.get("system_url") or keys.get("website") or "")
     group = re.match(r"https://www\.meetup\.com/([\w-]+)/", keys.get("feed_url", ""))
     name = group[1] if group else name
     part = keys.get("items", "").split(".")[:-1]        # "scotland.events": which of several lists
