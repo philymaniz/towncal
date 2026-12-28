@@ -19,9 +19,10 @@ arrives after the game; switch on `mirror_delete` and a game that is removed or 
 not linger (see "Supported sources" and "Mirror calendars").
 
 - One Python file, standard library only (Python 3.11+), POSIX (Linux, BSD, macOS).
-- Tested on: Ubuntu 24.04 with Python 3.11 to 3.15 and Radicale 3.9 as the CalDAV server (all tests), also with
-  Nextcloud, Baïkal, and Xandikos. The CI runs the unit tests on the same Python versions. Other POSIX systems
-  and CalDAV servers should work but have not been tested yet. Reports are welcome.
+- Tested on: Ubuntu 24.04 with Python 3.11 to 3.15, and FreeBSD 15.2 with Python 3.12, both with Radicale 3.9 as
+  the CalDAV server (all tests). On Ubuntu also with Nextcloud, Baïkal, and Xandikos. The CI runs the unit tests on
+  Ubuntu with the same Python versions. Other POSIX systems and CalDAV servers should work but have not been tested
+  yet. Reports are welcome.
 - Run it from cron or a systemd timer, a few times a day.
 - It only adds and updates its own entries. It never deletes anything, unless you switch on the
   opt-in special case `mirror_delete` for a calendar (see "Mirror calendars").
@@ -642,8 +643,8 @@ is no warranty. Copyright (C) 2026 philymaniz.
 ## How it was made
 
 towncal was written with an AI coding assistant (Claude, by Anthropic) at the author's direction.
-The author reviewed it and runs it for their own town's calendar; the tests and that daily use are
-what it is checked against.
+The author reviewed it. The calendar of the author's own town is kept by the private program that
+towncal was made from. towncal itself is checked by its tests and by reading real sites.
 
 Security problems: see `SECURITY.md`. Contributions: `CONTRIBUTING.md`.
 
