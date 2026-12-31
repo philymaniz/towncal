@@ -3,11 +3,43 @@
 """What a newcomer meets when something is not set up yet: each message must say what to do."""
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
+from test_sports import nhl
 from test_towncal import ROOT, Dav, Web, es
+
+
+class TestQuickStart(unittest.TestCase):
+    """The config of the README's quick start, copied out of it, with made-up games."""
+
+    def test_the_config_runs_twice_without_a_second_entry(self):
+        with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
+            part = f.read().split("## Quick start")[1].split("\n## ")[0]
+        conf = part.split("<<'END'\n")[1].split("\nEND\n")[0]
+        soon = es.dt.date.today() + es.dt.timedelta(days=5)
+        games = {"games": [nhl(n, "%sT23:00:00Z" % d, str(d)) for n, d in enumerate(soon + es.dt.timedelta(days=2 * k) for k in range(3))]}
+        web = Web({"https://api-web.nhle.com/v1/club-schedule-season/BOS/now": json.dumps(games)})
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}), \
+                mock.patch.object(es, "default_resolver", lambda host: ["192.0.2.1"]):
+            path = es.default_config_path({})
+            self.assertIn("cat > ~" + path[len(home):], part)
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(conf)
+            for words in ("Family: 3 events added, 0 changed, 0 as before.", "Family: 0 events added, 0 changed, 3 as before."):
+                self.assertIn(words.replace("3", "45"), part)
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = es.main(["run"], transport=web, environ={})
+                self.assertEqual(rc, 0, err.getvalue())
+                self.assertNotIn("level=warn", err.getvalue())
+                self.assertIn("%s\n  Calendar: %s/family.ics\n" % (words, home), out.getvalue())
+                with open(home + "/family.ics", encoding="utf-8") as f:
+                    self.assertEqual(f.read().count("BEGIN:VEVENT"), 3)
 
 
 class TestFirstSteps(unittest.TestCase):

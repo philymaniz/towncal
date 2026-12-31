@@ -5,6 +5,41 @@ All notable changes to this project are written down here. The format follows
 [Semantic Versioning](https://semver.org/). The version is written in `towncal.py` (`VERSION`,
 `towncal --version`) and in `pyproject.toml`.
 
+## [0.8.0] - 2026-12-31
+
+**The first run after this update** writes the coming games of an `nhl_schedule` source again, because they get a new
+end time. A calendar with more than `max_changes_per_run` (60) of them writes nothing and warns `too_many_changes`.
+Look at `towncal run --dry-run`, then run `towncal run --force` once. To keep the old length set
+`default_duration_minutes = 60`.
+
+### Added
+
+- `towncal run` ends with the result of each calendar in plain words on stdout: what changed, where the calendar is,
+  what could not be read and why, and how to try again. The `level=...` lines on stderr keep their form.
+- `towncal setup` asks for a name, a time zone, websites and a place (a calendar file or a CalDAV server) and writes a
+  config that runs as it is. It uses what `discover` finds, explains a site that cannot be used, and never changes an
+  existing file.
+- A config key that towncal does not know, or that stands in the wrong table or at a source type that does not have
+  it, is named in a warning (`config_unknown_key`) with the key that was probably meant. It was ignored without a word
+  before, so a filter with a typing error let everything in. The run goes on as before.
+
+### Documentation
+
+- The README starts with a quick start: from nothing to a calendar file with real games in five minutes, without a
+  calendar server.
+- A guide for phones, `docs/phone.md`: import or subscribe, how to serve the file, privacy, the steps for iPhone and
+  Android, and how long a change takes. With a picture of a finished calendar.
+- FreeBSD needs `syslog_facility = "daemon"`: with the default `user` the lines of good runs were in no log file.
+
+### Fixed
+
+- The `summary` line said `level=ok` although sources had failed. It is now `level=warn` when no source could be read,
+  and `level=info` when some failed or wait after a failure. The exit codes are the same. **If you watch for
+  `level=warn`**, a calendar whose only source fails is now reported at the first failure.
+- A key, token or password in the address of a feed was written to the log with the address. It is now `...`.
+- `nhl_schedule`: a game took one hour in the calendar. The league gives no end time, so it now takes 2 hours 30
+  minutes. `default_duration_minutes` of the calendar still wins, and all other source types keep their 60 minutes.
+
 ## [0.7.0] - 2026-12-27
 
 **The first run after this update** may write many entries at once in three cases: with a `caldav_url` that has a

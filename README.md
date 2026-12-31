@@ -3,6 +3,70 @@
 **Your community's events, in your own calendar.** One file, no dependencies, no cloud, no
 database, no Docker.
 
+## Quick start
+
+Five minutes, no calendar server, no account. You need Linux, a BSD or macOS with Python 3.11 or newer, and git
+(on Debian and Ubuntu: `sudo apt install git python3-venv`).
+
+**1. Install** it into a folder of its own:
+
+```
+git clone https://github.com/philymaniz/towncal.git
+python3 -m venv ~/towncal-venv
+~/towncal-venv/bin/pip install ./towncal
+```
+
+**2. Write a config.** This one takes the games of one hockey team from the league itself. (If you have a towncal
+config already, choose another file name here and add `--config FILE` after `towncal` below.)
+
+```
+mkdir -p ~/.config/towncal
+cat > ~/.config/towncal/towncal.toml <<'END'
+[[calendar]]
+name = "family"
+display_name = "Family"
+timezone = "America/New_York"     # yours, such as America/Chicago or Europe/Berlin
+file = "~/family.ics"             # the calendar is written here
+
+[[calendar.source]]
+id = "bruins"
+name = "Boston Bruins"
+type = "nhl_schedule"
+team = "BOS"                      # the three letters of the team in its scores
+END
+```
+
+**3. Run it:**
+
+```
+~/towncal-venv/bin/towncal run
+```
+
+It prints a line `ADD` for each game ahead and ends like this (the number depends on the season; in summer there
+may be no games yet):
+
+```
+Family: 45 events added, 0 changed, 0 as before.
+  Calendar: /home/you/family.ics
+```
+
+**4. Open `family.ics`** with your calendar program (a double click, or "Import" in its menu). Each game is there
+in your time zone, with the arena and the TV channels.
+
+**5. Run it again** whenever you like. Nothing is entered twice, only changes are written:
+
+```
+Family: 0 events added, 0 changed, 45 as before.
+```
+
+Next: events of your town, library or club instead of hockey: `~/towncal-venv/bin/towncal setup` asks for their
+websites and writes the config ("Your first calendar"). To have the calendar on your phones, and up to date by
+itself, read [The calendar on your phone](docs/phone.md).
+
+![A finished calendar: games, story times and town events of one month](docs/family-calendar.png)
+
+## What it does
+
 Keep the public events of your town, its library and its local organizers in one calendar of your
 own. towncal reads the event pages those sites already publish, keeps the events you care about
 (festivals, concerts, story times; not board meetings or garbage schedules), merges the same event
@@ -33,6 +97,7 @@ towncal provision         # create the calendar collection on the CalDAV server
 towncal run               # fetch and write the changes
 towncal status            # last runs, per-source health
 towncal discover URL      # which source types fit a website? prints config blocks to paste
+towncal setup             # asks a few questions and writes the config of a first calendar
 ```
 
 ## How it works
@@ -162,7 +227,7 @@ source:
 | `mobilize` | Mobilize (volunteer and civic events, many of them political), one organization | Set `organization` to its number: it is the `id` of `sponsor` in the answer of `https://api.mobilize.us/v1/events`, or ask the organization. Of an event with a private address only the town is taken, and never the contact person |
 | `apptegy` | Apptegy (websites of schools and school districts) | The page source of the school's events page names `thrillshare.com/api/v4/o/<number>/cms/events`; `towncal discover` finds the number. Set `organization` to it and `website` to the events page (the events have no pages of their own). |
 | `mlb_schedule` | Major League Baseball, one team | Set `team` to the team's number: open `https://statsapi.mlb.com/api/v1/teams?sportId=1` in a browser and look for its `id` (Boston is 111). The service is for personal, non-commercial use. Home games only: `only_venue = ['^Fenway Park$']`. |
-| `nhl_schedule` | National Hockey League, one team | Set `team` to the team's three letters as in its scores ("BOS"). |
+| `nhl_schedule` | National Hockey League, one team | Set `team` to the team's three letters as in its scores ("BOS"). The league gives no end time, so a game is entered as 2 hours 30 minutes, about what one takes without overtime (another length: `default_duration_minutes`). |
 | `jsonld_page` | Any events page that carries the schema.org `Event` data of all its events | As for `jsonld_sitemap`, but the data is in the source of the list page itself. Set `page_url`. Only that one page is read. |
 | `rss_feed` | RSS and Atom feeds whose items are events | Set `feed_url`. See "Feeds and open data" below for where the day of the event comes from. |
 | `json_feed` | Any address that answers with a JSON list of events, for example open-data portals (Socrata, ArcGIS) | Set `url` and name the fields. See "Feeds and open data" below. |
@@ -321,7 +386,7 @@ python3 -m venv ~/towncal-venv              # Debian, Ubuntu: apt install python
 export PATH="$HOME/towncal-venv/bin:$PATH"  # so that this shell finds towncal by its name
 
 mkdir -p ~/.config/towncal
-cp towncal.example.toml ~/.config/towncal/towncal.toml
+cp -n towncal.example.toml ~/.config/towncal/towncal.toml   # -n: a config that is there stays
 ```
 
 It also works without an installation: copy `towncal.py` anywhere and write `python3 /path/to/towncal.py`
@@ -334,6 +399,15 @@ With a CalDAV server, put its password into a file that only you can read:
 ```
 
 ## Your first calendar
+
+**The short way is `towncal setup`.** It asks for the name of the calendar, the time zone, one or more websites, and
+where the calendar goes: a calendar file (the default) or a CalDAV server. It looks at each website like
+`towncal discover`, shows the first events it finds and says why a site cannot be used. At the end it writes the
+config and prints the next command. An existing config or calendar file is never changed, a password is never asked
+for, and until the last question nothing is written (Ctrl-C stops it). It does not know the leagues
+(`nhl_schedule`, `mlb_schedule`) and sets no filters: add those to the config by hand.
+
+By hand:
 
 1. **Edit `~/.config/towncal/towncal.toml`.** In `[global]`: `caldav_url` and `caldav_user`. In
    `[[calendar]]`: `name`, `display_name`, `description`, `match_ignore_words` (the town's name), `timezone`, and
@@ -363,8 +437,9 @@ With a CalDAV server, put its password into a file that only you can read:
    towncal run
    ```
 
-   The last line of a good run is `level=ok summary ... added=5 ... write_errors=0`. A second run says
-   `unchanged=5`. `towncal status` shows the last runs and each source's health.
+   The run ends in plain words: `Exampleton Events: 5 events added, 0 changed, 0 as before.`, and where the calendar
+   is. A second run says `0 events added, 0 changed, 5 as before`. When something failed, it says what, why and how to
+   try again. `towncal status` shows the last runs and each source's health.
 6. **Open it on your phone or computer**: add your account of the CalDAV server (address, user, password)
    in the calendar settings; the new calendar is one of the account's calendars. On Android this needs an
    app such as DAVx5. For a calendar in a file see "A calendar in a file".
@@ -435,7 +510,8 @@ another calendar of the config has a `collection`; a calendar has one of the two
 
 - **Subscribe to it**: put the file into a folder that your web server serves and add its address in the
   calendar app ("subscribe", "from URL"). The app looks for changes by itself, often only once a day.
-  Whoever knows the address can read the calendar.
+  Whoever knows the address can read the calendar. [The calendar on your phone](docs/phone.md) has the steps for
+  iPhone and Android.
 - **Import it**: most calendar programs can import the file. That is a copy of this moment, later changes
   do not reach it.
 
@@ -448,6 +524,11 @@ start again, delete the file and run towncal. `adopt_feed_uids` does not apply t
 Default path: `$TOWNCAL_CONFIG`, else `$XDG_CONFIG_HOME/towncal/towncal.toml`, i.e.
 `~/.config/towncal/towncal.toml`. Override with `--config FILE`. `towncal.example.toml` is a
 commented example with the usual settings; the tables below have all of them.
+
+A key that towncal does not know (a typing error), or one in the wrong table, changes nothing. `run`, `provision` and
+`status` name it in a line `level=warn config_unknown_key key=only_titel table=[calendar.filters] ... did you mean
+only_title?`, never with its value, and go on. In TOML a key belongs to the table header above it: a setting of
+`[global]` below `[[calendar]]` is one of the calendar.
 
 ### `[global]`
 
@@ -468,7 +549,7 @@ commented example with the usual settings; the tables below have all of them.
 | `cache_max_age_days` | 30 | HTTP cache files not refreshed for this long are removed after each run |
 | `allow_private_hosts` | `[]` | Source hosts that may resolve to a private or local address (an intranet site) |
 | `syslog` | false | Also send the log lines to the local syslog (not in `--dry-run` or `status`) |
-| `syslog_tag`, `syslog_facility` | `towncal`, `user` | Syslog identity and facility |
+| `syslog_tag`, `syslog_facility` | `towncal`, `user` | Syslog identity and facility. On FreeBSD set `syslog_facility = "daemon"`, or the lines of good runs are in no file (see "Logging") |
 
 ### `[[calendar]]` (one per town)
 
@@ -485,7 +566,7 @@ commented example with the usual settings; the tables below have all of them.
 | `match_ignore_words` | `[]` | Words left out of that comparison (the town's name, which is in every title) |
 | `max_changes_per_run` | 60 | Write limit per run (see "Safety rules") |
 | `max_initial_import` | 200 | Write limit when the calendar holds no entries of towncal's yet (also a takeover run, see below) |
-| `default_duration_minutes` | 60 | Length of an event with a start time but no end |
+| `default_duration_minutes` | 60; NHL games 150 | Length of an event with a start time but no end. A number here counts for every source of the calendar, NHL games too; an end time that a source gives always wins |
 | `rain_date_pattern` | `(?i)\s*[-:]?\s*\brain date\b.*$` | Title part that marks a rain date |
 | `past_days` | 0 | The last N days are read and kept current too (a score added to a game's title after it was played); older entries stay frozen. 0..3660 |
 | `mirror_delete` | false | **Special case, deletes.** See "Mirror calendars" |
@@ -596,10 +677,28 @@ To stop deleting, remove the key or set it to false.
 
 ## Logging
 
-Every line goes to stderr as `towncal: level=<ok|info|warn|crit> <event> key=value ...`; a summary
+`towncal run` prints the planned and written changes to stdout, then for each calendar the result in plain words:
+what changed, where the calendar is, what could not be read and how to try again.
+
+The lines for programs go to stderr as `towncal: level=<ok|info|warn|crit> <event> key=value ...`; a `summary`
 line per calendar ends each run. With `syslog = true` the same lines also go to the local syslog
-(not during `--dry-run` or `status`). `towncal run` prints the planned and written changes to
-stdout. Point your monitoring at `level=warn` and `level=crit`.
+(not during `--dry-run` or `status`). Point your monitoring at `level=warn` and `level=crit`.
+
+**On FreeBSD set `syslog_facility = "daemon"`**; the lines are then in `/var/log/daemon.log`. `level=ok` and
+`level=info` are sent with the priority `info`, and FreeBSD's standard `/etc/syslog.conf` keeps nothing below
+`notice` of the default facility `user`: only the warnings and errors arrive, in `/var/log/messages`. (A line
+`user.info` with a file of its own in `syslog.conf` does it as well.)
+
+| Run | `summary` line | Exit code |
+|---|---|---|
+| Every source was read, changes or not | `level=ok` | 0 |
+| A source waits after an earlier failure, none failed now | `level=info` | 0 |
+| Some sources failed, others were read | `level=info`; `source_failed` is `level=warn` from the 4th failure in a row (`source_alert_after`) | 1 |
+| No source could be read | `level=warn` | 1 |
+| A write failed | `level=warn` | 1 |
+| Over the limit of changes, nothing written | no summary, `level=warn too_many_changes` | 1 |
+
+A key or token in the address of a feed is shown as `...` in all these lines.
 
 ## CalDAV servers
 

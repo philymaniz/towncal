@@ -22,7 +22,7 @@ caldav_alert_after = 2     # consecutive runs without CalDAV before a warn line
 # allow_private_hosts = []   # source hosts that may resolve to a private/local address (intranet)
 syslog = false             # true: also send the log lines to the local syslog
 syslog_tag = "towncal"
-syslog_facility = "user"
+syslog_facility = "user"   # FreeBSD: "daemon" (/var/log/daemon.log), else the lines of good runs are in no file
 
 # ---------------------------------------------------------------------------------------------
 [[calendar]]
@@ -43,7 +43,7 @@ max_initial_import = 200
 # mirror_delete = false   # SPECIAL CASE: true DELETES entries no source lists any more
 #                         # (only after a run where every source was read fine; see README
 #                         # "Mirror calendars"). Leave it off for a town calendar.
-default_duration_minutes = 60
+# default_duration_minutes = 60   # an event without an end time; left out: 60, a game of nhl_schedule 150
 rain_date_pattern = '(?i)\s*[-:]?\s*\brain date\b.*$'
 
 [calendar.filters]

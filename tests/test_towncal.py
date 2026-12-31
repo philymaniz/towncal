@@ -830,7 +830,8 @@ class TestMain(unittest.TestCase):
         self.assertEqual(dav.items, {})
         rc, out3, err3 = self.main(["status"])
         self.assertIn("calendar exampleton-events", out3)
-        self.assertTrue([m for m in cap.records if m.startswith("level=ok summary calendar=exampleton-events")])
+        self.assertTrue([m for m in cap.records if m.startswith("level=warn summary calendar=exampleton-events")])
+        self.assertFalse([m for m in cap.records if m.startswith("level=ok")])
         self.assertNotIn(PASSWORD, out + err + out2 + err2 + out3 + err3 + json.dumps(cap.records))
 
     def test_offline_dry_run_without_cache(self):

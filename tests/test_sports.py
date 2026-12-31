@@ -6,8 +6,12 @@ shapes of the leagues' schedule services.
 Run:  python3 -m unittest discover -s tests
 """
 import datetime as dt
+import json
+import re
 import unittest
 
+from test_calendar_file import FileEnv
+from test_ics_feed import FEED, feed, source, vevent
 from test_meetings import fetch, load_source
 from test_towncal import es
 
@@ -96,6 +100,44 @@ class TestNhl(unittest.TestCase):
     def test_no_games(self):
         with self.assertRaises(es.SourceError):
             fetch(self.SRC, [("club-schedule", [])])
+
+
+class TestLength(unittest.TestCase):
+    """Start and end of a game in the written calendar file: a league gives no end time."""
+    NHL = {"id": "owls", "type": "nhl_schedule", "team": "HIL", "priority": 20}
+    MLB = {"id": "goats", "type": "mlb_schedule", "team": 1}
+
+    def exported(self, *sources, **over):
+        """{source id: (start, end)} in local time, and the env after one run; every source has one event at 7 pm."""
+        e = FileEnv({"https://api-web.nhle.com/v1/club-schedule-season/HIL/now": json.dumps(
+                         {"games": [nhl(1, "2026-12-11T00:00:00Z", "2026-12-10")]}),
+                     "https://statsapi.mlb.com/api/v1/schedule?sportId=1&teamId=1&startDate=2026-12-08&endDate=2028-01-12":
+                         json.dumps({"dates": [{"games": [mlb(1, "2026-12-13T00:00:00Z", "2026-12-12")]}]}),
+                     FEED: feed(vevent("a", "Practice", "20261215T000000Z"),
+                                vevent("b", "Beer league hockey", "20261216T000000Z", "20261216T011500Z"))},
+                    filters={}, source=[dict(s) for s in sources], **over)
+        rc, _counts = e.run()
+        self.assertEqual(rc, 0, e.lines)
+        out = {}
+        for text in e.events().values():
+            at = [re.search(r"%s;TZID=America/New_York:\d{8}T(\d{4})00" % k, text)[1] for k in ("DTSTART", "DTEND")]
+            out.setdefault(re.search(r"X-EVENT-SYNC-KEYS:(\w+)", text)[1], []).append(tuple(at))
+        return {k: sorted(v) for k, v in out.items()}, e
+
+    def test_nhl_two_and_a_half_hours_and_the_others_one(self):
+        got, e = self.exported(self.NHL, self.MLB, *source())
+        self.assertEqual(got, {"owls": [("1900", "2130")], "goats": [("1900", "2000")],
+                               "team": [("1900", "2000"), ("1900", "2015")]})
+        text = next(t for t in e.events().values() if "owls" in t)
+        self.assertIn("7:00 PM - 9:30 PM (end time not announced)", text.replace("\\", ""))
+        _rc, counts = e.run()
+        self.assertEqual((counts["added"], counts["updated"], counts["unchanged"]), (0, 0, 4))
+
+    def test_a_length_in_the_config_wins_and_an_end_of_the_feed_stays(self):
+        for minutes, end in ((60, "2000"), (180, "2200")):
+            got, _e = self.exported(self.NHL, self.MLB, *source(), default_duration_minutes=minutes)
+            self.assertEqual(got, {"owls": [("1900", end)], "goats": [("1900", end)],
+                                   "team": sorted([("1900", end), ("1900", "2015")])})
 
 
 class TestConfig(unittest.TestCase):

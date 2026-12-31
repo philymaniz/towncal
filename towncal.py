@@ -14,6 +14,7 @@ Usage:    towncal [--config FILE] run [--dry-run] [--calendar NAME] [--force] [-
           towncal [--config FILE] provision [--dry-run] [--calendar NAME]
           towncal [--config FILE] status [--calendar NAME]
           towncal discover URL [--timezone ZONE]
+          towncal [--config FILE] setup
 Commands: run          fetch the sources, plan, write the changes (adds and updates only; deletes
                        only in a calendar with mirror_delete = true, see "Safety rules")
           provision    create the calendar collection (MKCALENDAR) or correct its name,
@@ -22,6 +23,8 @@ Commands: run          fetch the sources, plan, write the changes (adds and upda
           status       print the saved state: last attempt/success, per-source health, last counts
           discover     look at a website, try the source types that fit and print config blocks to
                        paste; needs no config and writes nothing
+          setup        ask for a name, a time zone, websites and a place, and write a config for them;
+                       an existing file is never changed
 Options:  --dry-run    fetch and plan, print what would change; no calendar writes, no source-health
                        update, no syslog lines (the HTTP cache is still used and refreshed)
           --offline    use only cached source responses (no network requests to the sources, no
@@ -59,6 +62,7 @@ import collections
 import contextlib
 import dataclasses
 import datetime as dt
+import difflib
 import email.utils
 import fcntl
 import functools
@@ -72,6 +76,7 @@ import logging.handlers
 import math
 import os
 import re
+import shlex
 import socket
 import sys
 import tempfile
@@ -83,9 +88,9 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import xml.parsers.expat
 import zlib
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, available_timezones
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 PROJECT_URL = "https://github.com/philymaniz/towncal"  # goes into the User-Agent
 DEFAULT_USER_AGENT = "towncal/%s" % VERSION + (" (+%s)" % PROJECT_URL if PROJECT_URL else "")
 # Kept from the tool towncal grew out of, so that calendars written by it stay recognised:
@@ -431,6 +436,7 @@ class Occ:
     ages: str = ""                     # these three are for the filters only: whom the event is for, what the
     price: str = ""                    # source says about its price beside cost, and that the page which names
     page_failed: bool = False          # the place could not be read
+    usual_minutes: int = 0             # how long such an event lasts, for a start without an end (0: 60 minutes)
 
 
 MAX_SPAN_DAYS = 31
@@ -2090,9 +2096,15 @@ def rrule_until(rule, tz):
 _PRIVATE_ADDRESS = re.compile(r"(/private-)[0-9a-f]+(?![\w-])")
 
 
+# "?token=abc", "&api_key=abc" and "https://user:password@host" in an address
+_SECRET_PARAM = re.compile(r"""(?i)([?&][\w.-]*(?:key|token|secret|sig|signature|pass|passwd|password|pwd|auth|hash)=)[^&#\s"'<>\])]+""")
+_USERINFO = re.compile(r"(?i)(https?://)[^/?#\s@]+@")
+
+
 def hide_private(text):
-    """A text without the secret part of a private calendar address (.../private-0123abcd/basic.ics)."""
-    return _PRIVATE_ADDRESS.sub(r"\1...", text)
+    """A text without the secrets that an address in it may carry: the secret part of a private calendar
+    (.../private-0123abcd/basic.ics), a key or token among its parameters, a user name and password."""
+    return _USERINFO.sub(r"\1...@", _SECRET_PARAM.sub(r"\1...", _PRIVATE_ADDRESS.sub(r"\1...", text)))
 
 
 def _clock_times(ev):
@@ -3058,6 +3070,7 @@ def _mlb_game(src, ctx, g):
 
 NHL_KINDS = {1: "Preseason", 2: "Regular Season", 3: "Playoffs"}
 NHL_STATES = {"PPD": "POSTPONED", "CNCL": "CANCELLED"}
+NHL_GAME_MINUTES = 150                    # the league gives no end time; about a game without overtime, breaks included
 
 
 def fetch_nhl_schedule(src, ctx):
@@ -3080,7 +3093,7 @@ def _nhl_game(src, ctx, g):
     page = "https://www.nhl.com%s" % g["gameCenterLink"] if str(g.get("gameCenterLink")).startswith("/") else ""
     return event_occs(src, ctx, g["id"], game_title(src, side(g["awayTeam"]), side(g["homeTeam"]),
                                                     g.get("gameState") in ("OFF", "FINAL")),
-                      start, status=NHL_STATES.get(state, "CONFIRMED"),
+                      start, status=NHL_STATES.get(state, "CONFIRMED"), usual_minutes=NHL_GAME_MINUTES,
                       category=join_place("Ice hockey", NHL_KINDS.get(g.get("gameType"))),
                       notes=(["Time not announced."] if state == "TBD" else []) + (["TV: %s" % tv] if tv else []),
                       venue=(g.get("venue") or {}).get("default") or "", source_url=page or "https://www.nhl.com/schedule")
@@ -3680,11 +3693,51 @@ REQUIRED_KEYS = {
     "rss_feed": ("feed_url",),
     "jsonld_page": ("page_url",),
 }
+# all keys that a source of each type reads beside SOURCE_COMMON and the filters; tests/test_config_keys.py
+# compares this with what the adapters read
+SOURCE_KEYS = {typ: frozenset(keys.split()) for typ, keys in {
+    "civicplus_calendar": "base_url categories detail_max_age_hours detail_pages max_page_bytes months_ahead website",
+    "jsonld_sitemap": "allowed_hosts max_events_per_page max_page_bytes max_pages page_max_age_hours sitemap_url "
+                      "skip_lastmod_older_than_days use_description use_offers",
+    "tribe_events": "base_url max_pages times_are_local",
+    "librarycalendar_json": "address feed_url include_program_types venue",
+    "ics_feed": "feed_url keep_alarms keep_uids max_feed_bytes robots_disallow_ok site_url times_are_local use_description",
+    "legistar": "client days_ahead max_feed_bytes max_pages use_description website",
+    "civicclerk": "client days_ahead max_feed_bytes max_pages use_description website",
+    "escribe": "client days_ahead max_feed_bytes use_description website",
+    "iqm2": "client days_ahead max_feed_bytes use_description website",
+    "communico": "address base_url days_ahead max_feed_bytes use_description website",
+    "localist": "base_url days_ahead max_feed_bytes max_pages use_description website",
+    "nps_events": "api_key_env api_key_file days_ahead max_feed_bytes max_pages park_codes use_description website",
+    "bibliocommons": "client days_ahead max_feed_bytes max_pages use_description website",
+    "revize_calendar": "base_url cms_host keep_uids max_feed_bytes use_description website webspace",
+    "libcal": "base_url calendar_id days_ahead max_feed_bytes max_pages use_description website",
+    "assabet": "client days_ahead max_feed_bytes use_description use_offers",
+    "recdesk": "client days_ahead event_types max_feed_bytes use_description website",
+    "myrec": "client days_ahead max_feed_bytes use_description website",
+    "mobilize": "days_ahead max_feed_bytes max_pages organization use_description website",
+    "oparl": "body changed_months max_feed_bytes max_pages page_max_age_hours system_url use_description website",
+    "boardbook": "max_feed_bytes organization use_description website",
+    "apptegy": "days_ahead max_feed_bytes max_pages organization times_are_local use_description website",
+    "mlb_schedule": "days_ahead max_feed_bytes show_scores team use_description website",
+    "nhl_schedule": "max_feed_bytes show_scores team use_description website",
+    "json_feed": "day_first days_ahead fields items max_feed_bytes site_url times_are_local url use_description website",
+    "rss_feed": "date_from day_first feed_url max_feed_bytes site_url times_are_local use_description website",
+    "jsonld_page": "max_events_per_page max_page_bytes page_max_age_hours page_url use_description use_offers",
+}.items()}
+SOURCE_COMMON = frozenset("id name type priority organizer enabled allow_empty max_events robots_unavailable_ok".split())
+GLOBAL_KEYS = frozenset("""caldav_url caldav_user password_file password_env state_dir user_agent timeout min_delay
+    source_alert_after caldav_alert_after allow_insecure_caldav run_deadline_minutes cache_max_age_days allow_private_hosts
+    syslog syslog_tag syslog_facility""".split())
+CALENDAR_KEYS = frozenset("""name collection file display_name description color timezone horizon_days match_threshold
+    match_ignore_words max_changes_per_run max_initial_import default_duration_minutes rain_date_pattern past_days
+    mirror_delete adopt_feed_uids adopt_any_file_name enabled filters source""".split())
 # config values that become a part of a host name or address
 CLIENT_NAMES = {"client": re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*"), "webspace": re.compile(r"[A-Za-z0-9][\w-]*", re.A),
                 "cms_host": re.compile(r"[a-z0-9-]+\.revize\.com")}
 FILTER_KEYS = ("exclude_title", "include_title", "exclude_category", "only_title", "only_category", "only_venue",
                "only_age", "exclude_age")
+ALL_FILTER_KEYS = frozenset(FILTER_KEYS + ("only_times", "only_free", "exclude_paid"))
 _WEEK = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _TIMES_RULE = re.compile(r"(%s)(?:-(%s))?(?: +(\d\d?):(\d\d)-(\d\d?):(\d\d))?" % (("|".join(_WEEK),) * 2))
 _NUMBER = r"(?<![\d.,])\d+(?:[.,]\d{3})*(?:[.,]\d\d?)?(?!\d)"
@@ -4005,7 +4058,7 @@ def build_entry(g, cal, existing):
     timed = next((o for o in occs if o.start), None)
     start, end = (timed.start, timed.end) if timed else (None, None)
     if start and not end:
-        end = start + dt.timedelta(minutes=int(cal.get("default_duration_minutes", 60)))
+        end = start + dt.timedelta(minutes=int(cal.get("default_duration_minutes", timed.usual_minutes or 60)))
     venue, address = first("venue"), ""
     for o in occs:                       # the address that belongs with a venue, else any
         if o.address and (not venue or o.venue == venue or not o.venue):
@@ -4714,8 +4767,9 @@ class Logger:
         self.handlers = list(handlers)
 
     def __call__(self, level, text):
-        """Log one line. Control and line-separator characters from source text are shown escaped."""
-        text = log_safe(text)
+        """Log one line, without secrets of an address in it. Control and line-separator characters from
+        source text are shown escaped."""
+        text = log_safe(hide_private(text))
         self.lines.append((level, text))
         if not self.quiet:
             print("towncal: level=%s %s" % (level, text), file=sys.stderr)
@@ -4813,8 +4867,11 @@ def plan_line(e, ex, patched):
                                       " (status only; a source is down)" if patched else ""))
 
 
-def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, today=None):
-    """Run one calendar: read what is there, fetch every source, merge, plan and write the changes; returns (exit code, counts)."""
+def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, today=None, report=None):
+    """Run one calendar: read what is there, fetch every source, merge, plan and write the changes; returns (exit code, counts).
+    report: a dict that gets what result_text needs beside the counts (what failed, why and until when)."""
+    report = {} if report is None else report
+    report.update(failed=[], waiting=[], trouble="", planned=0, limit=0, write_error="")
     g = cfg["global"]
     name = cal["name"]
     tz = ZoneInfo(cal["timezone"])
@@ -4842,6 +4899,7 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
             if not args.dry_run:
                 log("crit", "collection_missing calendar=%s collection=%s (run: towncal provision)"
                     % (name, path))
+                report["trouble"] = "there is no calendar %s on the server yet; \"towncal provision\" creates it" % path
                 return 2, counts
             log("info", "collection_missing calendar=%s collection=%s (dry run: planned as empty; "
                 "provision creates it)" % (name, path))
@@ -4850,8 +4908,10 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
             items = dav.list_items(path)
     except DavAuthError as e:
         log("crit", "caldav_auth calendar=%s error=[%s]" % (name, e))
+        report["trouble"] = str(e)
         return 2, counts
     except (DavError, ET.ParseError) as e:
+        report["trouble"] = str(e)
         if cal.get("file"):
             log("crit", "calendar_file calendar=%s error=[%s]" % (name, e))
             return 2, counts
@@ -4916,6 +4976,7 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
             unavailable.add(sid)
             log("info", "source_backoff calendar=%s source=%s failures=%d next_try=%s" % (
                 name, sid, ss.get("failures", 0), time.strftime("%H:%M", time.localtime(ss["next_try"]))))
+            report["waiting"].append((src.get("name", sid), ss.get("last_error", ""), ss["next_try"]))
             continue
         filt = Filters(cal.get("filters"), src)
         ctx = Ctx(fetcher, tz, keep_from, horizon, filt.keep, log=log)
@@ -4954,6 +5015,7 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
                           next_try=clock() + min(2 ** min(n - 1, 10), BACKOFF_MAX_H) * 3600 - 300)
             lvl = "warn" if n >= alert_after and (n - alert_after) % 4 == 0 else "info"
             log(lvl, "source_failed calendar=%s source=%s failures=%d error=[%s]" % (name, sid, n, err[:300]))
+            report["failed"].append((src.get("name", sid), err[:300], 0 if args.dry_run else ss["next_try"]))
             continue
         # source read fine: sanity-check the item count against the last run, then reset its failure state
         items = ctx.items_seen - ctx.gone
@@ -5149,6 +5211,7 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
         log("warn", "too_many_changes calendar=%s planned=%d limit=%d (no writes; check the sources, then "
             "run with --force)" % (name, len(plan) + len(deletes), limit))
         cs["last_plan_blocked"] = len(plan) + len(deletes)
+        report.update(planned=len(plan) + len(deletes), limit=limit)
         return 1, counts
     # write the plan one entry at a time; a conflict is retried next run, a write error sets rc 1
     rc, gone = 0, 0                      # gone: writes in a row without an answer of the server
@@ -5176,9 +5239,11 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
             log("info", "conflict calendar=%s uid=%s (changed meanwhile; retried next run)" % (name, e.uid))
         except DavAuthError as err:
             log("crit", "caldav_auth calendar=%s error=[%s]" % (name, err))
+            report["trouble"] = str(err)
             return 2, counts
         except DavError as err:
             counts["write_errors"] += 1
+            report["write_error"] = str(err)
             rc = 1
             log("warn", "write_failed calendar=%s uid=%s error=[%s]" % (name, e.uid, err))
             gone = gone + 1 if isinstance(err, DavUnreachable) else 0
@@ -5220,9 +5285,11 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
                 name, ex.uid))
         except DavAuthError as err:
             log("crit", "caldav_auth calendar=%s error=[%s]" % (name, err))
+            report["trouble"] = str(err)
             return 2, counts
         except DavError as err:
             counts["write_errors"] += 1
+            report["write_error"] = str(err)
             rc = 1
             log("warn", "write_failed calendar=%s uid=%s error=[%s] (delete)" % (name, ex.uid, err))
     # a calendar file is written now, once, with all changes; a CalDAV server has them already
@@ -5239,13 +5306,17 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
                 log("info", "conflict calendar=%s error=[%s] (not written; retried next run)" % (name, err))
             else:
                 counts["write_errors"] += 1
+                report["write_error"] = str(err)
                 rc = 1
                 log("warn", "write_failed calendar=%s error=[%s]" % (name, err))
     if unmanaged:
         log("info", "unmanaged_items calendar=%s count=%d (not ours, never touched)" % (name, unmanaged))
     # summary line for the log and the state file
     counts["duration_s"] = round(clock() - t0, 1)
-    level = "ok" if counts["write_errors"] == 0 else "warn"
+    # "ok" only when every source was read and every write went through. Nothing read at all is a warning; one
+    # source of several is not yet (source_failed warns after source_alert_after runs), but it is not "ok" either
+    level = "warn" if counts["write_errors"] or counts["sources_failed"] and not counts["sources_ok"] else \
+        "info" if counts["sources_failed"] or counts["sources_skipped"] else "ok"
     summary = " ".join("%s=%s" % (k, counts[k]) for k in (
         "duration_s", "sources_ok", "sources_failed", "sources_skipped", "discovered", "added", "updated",
         "unchanged", "frozen", "held", "cancelled", "duplicates", "missing", "parse_errors", "conflicts", "write_errors")
@@ -5259,6 +5330,78 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
     if counts["sources_failed"]:
         rc = rc or 1
     return rc, counts
+
+
+def plain_error(error):
+    """The reason of a failure for people: no address but its host, and what the usual ones mean."""
+    text = re.sub(r"https?://[^\s'\"<>\])]+", lambda m: host_of(m[0]) or "the site", hide_private(str(error)))
+    m = re.match(r"status (\d+)\b", text)
+    if text.startswith("robots.txt disallows"):
+        text = "the site's robots.txt does not let programs read this address"
+    elif m:
+        why = {"401": "it wants a login", "403": "it refuses programs", "404": "there is no such page, check the address",
+               "410": "the page is gone, check the address", "429": "too many requests"}.get(
+                   m[1], "a fault of the site" if m[1] >= "500" else "")
+        text = "the site answered %s%s" % (m[1], why and ": " + why)
+    elif text.startswith("network: "):
+        text = "no good connection: " + text[9:]
+    return log_safe(text)[:200].rstrip(". ")
+
+
+def result_text(cal, rc, counts, report, args, command="towncal"):
+    """What a run did to one calendar, in plain words: what changed, where it is, what failed and how to try
+    again. The lines level=... on stderr stay the ones for programs. command: how towncal was called."""
+    def events(n):
+        """"1 event", "2 events"."""
+        return "%d event%s" % (n, "" if n == 1 else "s")
+
+    def clock_text(t):
+        """The time of the next try, with the day when it is not today."""
+        at = time.localtime(t)
+        return time.strftime("%H:%M" if at[:3] == time.localtime()[:3] else "%H:%M on %Y-%m-%d", at)
+
+    run = "%s run --calendar %s" % (command, cal["name"])
+    dry, target = args.dry_run, cal.get("file") or "%s on the CalDAV server" % cal["collection"]
+    name = cal["display_name"]
+    changed = counts["added"] + counts["updated"] + counts["deleted"]
+    if report["trouble"]:
+        done = "; %s went in before that" % events(changed) if changed and not cal.get("file") else ", nothing was changed"
+        return log_safe("%s: the calendar cannot be read or written%s." % (name, done)) + "\n  Why: %s.\n  Then run again: %s" % (
+            plain_error(report["trouble"]), run)
+    lines, failed, waiting = [], report["failed"], report["waiting"]
+    if report["planned"]:
+        lines += ["%s: nothing was written, %d changes at once are more than the limit of %d." % (
+                      name, report["planned"], report["limit"]),
+                  "  Look at them: %s --dry-run" % run, "  When they are right: %s --force" % run]
+    elif (failed or waiting) and not counts["sources_ok"]:
+        lines.append("%s: no source could be read, the calendar stays as it is." % name)
+    else:
+        parts = ["%s %s%s" % (events(counts["added"]), "would be " if dry else "", "added"), "%d changed" % counts["updated"]]
+        parts += ["%d deleted" % counts["deleted"]] if counts["deleted"] else []
+        parts += ["%d as before" % (counts["unchanged"] + counts["held"] + counts["frozen"])]
+        lines.append("%s: %s%s." % (name, "dry run, nothing written: " if dry else "", ", ".join(parts)))
+    lines.append("  Calendar: %s" % target)
+    if report["write_error"]:
+        lines.append("  Not written: %s. The next run tries again: %s" % (plain_error(report["write_error"]), run))
+    elif counts["conflicts"]:
+        lines.append("  Something else changed the calendar during the run; the next run writes the rest: %s" % run)
+    for source, error, _next in failed:
+        lines.append("  Not read: %s (%s)." % (source, plain_error(error)))
+    for source, error, at in waiting:
+        lines.append("  Not asked: %s failed before%s and has a pause until %s." % (
+            source, " (%s)" % plain_error(error) if error else "", clock_text(at)))
+    if failed or waiting:
+        later = max([at for _s, _e, at in failed + waiting])
+        lines.append("  The events of %s that are in the calendar stay as they are." % (
+            "this source" if len(failed + waiting) == 1 else "these sources"))
+        if getattr(args, "offline", False):
+            lines.append("  To try again: %s (without --offline)" % run)
+        elif later:
+            lines.append("  To try again: %s after %s, or at once with --force (that also lifts the limit on the number of "
+                         "changes)" % (run, clock_text(later)))
+        else:
+            lines.append("  To try again: %s%s" % (run, " --dry-run" if dry else ""))
+    return "\n".join(map(log_safe, lines))
 
 
 
@@ -5444,6 +5587,42 @@ def load_config(path):
         c.setdefault("source", [])
         check_filters(c.get("filters") or {}, "calendar %r filters" % c["name"])
     return cfg
+
+
+def unknown_keys(cfg):
+    """What a loaded config holds that towncal does not read: a text for each key, with its table and a hint. A
+    typing error in a filter lets everything in, so it must be said. Never the value: it may be a password."""
+    any_source = frozenset().union(*SOURCE_KEYS.values()) | SOURCE_COMMON
+    homes = (("[global]", GLOBAL_KEYS), ("[[calendar]]", CALENDAR_KEYS), ("[calendar.filters]", ALL_FILTER_KEYS),
+             ("[[calendar.source]]", any_source))
+    out = []
+
+    def check(table, known, title, here, where=""):
+        """Add a text for each key of a table that is not known. title: the table as the config writes it;
+        here: its place in homes; where: which calendar and source."""
+        for key in table if isinstance(table, dict) else ():
+            if key in known:
+                continue
+            near = difflib.get_close_matches(key.lower(), sorted(known), 1)
+            other = [t for t, keys in homes if key in keys and t != here]
+            if here == "[[calendar.source]]" and key in any_source:
+                hint = "a source of type %s does not have it" % table["type"]
+            elif other:
+                hint = "it belongs in %s" % " or ".join(other)
+            else:
+                hint = "did you mean %s?" % near[0] if near else "no key has a name like it"
+            out.append("key=%s table=%s%s (it does nothing: %s)" % (log_safe(key)[:60], title, where, hint))
+
+    check(cfg, {"global", "calendar"}, "top-level", "")
+    check(cfg["global"], GLOBAL_KEYS, "[global]", "[global]")
+    for c in cfg["calendar"]:
+        where = " calendar=%s" % c["name"]
+        check(c, CALENDAR_KEYS, "[[calendar]]", "[[calendar]]", where)
+        check(c.get("filters"), ALL_FILTER_KEYS, "[calendar.filters]", "[calendar.filters]", where)
+        for s in c["source"]:
+            check(s, SOURCE_KEYS[s["type"]] | SOURCE_COMMON | ALL_FILTER_KEYS, "[[calendar.source]]", "[[calendar.source]]",
+                  "%s source=%s" % (where, s["id"]))
+    return out
 
 
 def read_secret(path, var, environ, need):
@@ -5742,92 +5921,309 @@ def _patient_sleep(seconds):
     time.sleep(seconds)
 
 
+def site_address(text):
+    """What somebody typed as the address of a website, as an http(s) URL; None when it cannot be one."""
+    text = re.sub(r"(?i)^webcal:", "https:", text.strip())
+    url = text if "://" in text else "https://" + text
+    return url if safe_url(url) else None
+
+
+def discover_site(url, cache, args, transport, say, stats):
+    """Look at a page (and at the calendar pages it links to) and try the source types that fit: yields (type, keys,
+    number of events, samples, parse errors, more) for each that works. say: gets a comment line for each that does
+    not; stats["read"]: how many pages were read. args: user_agent and timezone."""
+    tz = ZoneInfo(args.timezone)
+    today = dt.datetime.now(tz).date()
+    fetcher = Fetcher(cache, args.user_agent, min_delay=2, transport=transport, deadline=time.time() + 600,
+                      sleep=_patient_sleep)
+    fetcher.min_age = 3600           # one look at the site: no address is asked twice
+
+    def get(address):
+        """The text of an address or None; what was wrong goes into the output."""
+        try:
+            return fetcher.get(address, max_age=3600, max_bytes=ICS_MAX_BYTES)
+        except FetchError as e:
+            say("# not read: %s" % log_safe(e).replace("allow_private_hosts in [global] permits it", "discover reads "
+                                                       "public addresses only")[:300])
+            return None
+
+    # the address alone can say enough: then the page itself is not asked for
+    todo, seen, tried, works = [url], set(), [], 0
+    stats["read"] = 0
+    by_name = any(re.fullmatch(pat, host_of(url)) for _t, pat, _k, _v in _KNOWN_HOSTS)
+    while (todo or by_name) and len(seen) < DISCOVER_PAGES and not works:
+        if by_name:
+            address, page, by_name = url, "", False
+        else:
+            address = todo.pop(0)
+            seen.add(address)
+            page = get(address)
+            if page is None:
+                continue
+            stats["read"] += 1
+        try:
+            found = find_sources(address, page, get, today)
+        except SourceError as e:
+            say("# %s: %s" % (log_safe(address)[:200], log_safe(e)[:300]))
+            found = []
+        for typ, keys in found:
+            if (typ, keys) in tried:
+                continue
+            tried.append((typ, keys))
+            try:
+                n, samples, errors, more = try_source(typ, keys, fetcher, tz, today)
+            except (FetchError, SourceError) as e:
+                say("# %s looked possible, but: %s" % (typ, log_safe(e)[:300]))
+                if typ == "librarycalendar_json" and str(e).startswith("robots.txt disallows"):
+                    say("# LibraryCalendar lets in only the search engines and link previews that its robots.txt names, "
+                        "so towncal cannot read this library.")
+                continue
+            except Exception as e:  # noqa: BLE001  one hostile answer must not end the command
+                say("# %s looked possible, but: bug: %s" % (typ, log_safe("%s: %s" % (type(e).__name__, e))[:300]))
+                continue
+            works += 1
+            yield typ, keys, n, samples, errors, more
+        if stats["read"] == 1 and page:       # a home page: its calendar pages are looked at as well
+            todo += list(dict.fromkeys(
+                x.split("#")[0] for x, text in page_links(page, address) if host_of(x) == host_of(url) and safe_url(x) and
+                re.search(r"(?i)calendar|event", urllib.parse.urlsplit(x).path + " " + text) and x.split("#")[0] != address and
+                not re.search(r"(?i)\.(?:css|js|png|jpe?g|gif|svg|pdf|xml|json|ics|woff2?)$", urllib.parse.urlsplit(x).path)))
+
+
 def cmd_discover(args, transport, say=functools.partial(print, flush=True)):
-    """Look at a page (and at the calendar pages it links to), try the source types that fit and print
-    a config block for each that works. The whole output is valid TOML. 0 = found, 1 = nothing."""
-    url = args.url if "://" in args.url else "https://" + args.url
-    if not safe_url(url):
+    """Look at a website, try the source types that fit and print a config block for each that works. The whole
+    output is valid TOML. 0 = found, 1 = nothing."""
+    url = site_address(args.url)
+    if not url:
         raise SystemExit("towncal discover: not an http(s) address: %s" % log_safe(args.url))
     try:
-        tz = ZoneInfo(args.timezone)
+        ZoneInfo(args.timezone)
     except (KeyError, ValueError, OSError):
         raise SystemExit("towncal discover: unknown time zone %s" % log_safe(args.timezone)) from None
-    today = dt.datetime.now(tz).date()
+    works, stats, used = 0, {}, []
     with tempfile.TemporaryDirectory(prefix="towncal-") as cache:
-        fetcher = Fetcher(cache, args.user_agent, min_delay=2, transport=transport, deadline=time.time() + 600,
-                          sleep=_patient_sleep)
-        fetcher.min_age = 3600           # one look at the site: no address is asked twice
-
-        def get(address):
-            """The text of an address or None; what was wrong goes into the output."""
-            try:
-                return fetcher.get(address, max_age=3600, max_bytes=ICS_MAX_BYTES)
-            except FetchError as e:
-                say("# not read: %s" % log_safe(e).replace("allow_private_hosts in [global] permits it", "discover reads "
-                                                           "public addresses only")[:300])
-                return None
-
-        # the address alone can say enough: then the page itself is not asked for
-        todo, seen, tried, works, read, used = [url], set(), [], 0, 0, []
-        by_name = any(re.fullmatch(pat, host_of(url)) for _t, pat, _k, _v in _KNOWN_HOSTS)
-        while (todo or by_name) and len(seen) < DISCOVER_PAGES and not works:
-            if by_name:
-                address, page, by_name = url, "", False
-            else:
-                address = todo.pop(0)
-                seen.add(address)
-                page = get(address)
-                if page is None:
-                    continue
-                read += 1
-            try:
-                found = find_sources(address, page, get, today)
-            except SourceError as e:
-                say("# %s: %s" % (log_safe(address)[:200], log_safe(e)[:300]))
-                found = []
-            for typ, keys in found:
-                if (typ, keys) in tried:
-                    continue
-                tried.append((typ, keys))
-                try:
-                    n, samples, errors, more = try_source(typ, keys, fetcher, tz, today)
-                except (FetchError, SourceError) as e:
-                    say("# %s looked possible, but: %s" % (typ, log_safe(e)[:300]))
-                    if typ == "librarycalendar_json" and str(e).startswith("robots.txt disallows"):
-                        say("# LibraryCalendar lets in only the search engines and link previews that its robots.txt names, "
-                            "so towncal cannot read this library.")
-                    continue
-                except Exception as e:  # noqa: BLE001  one hostile answer must not end the command
-                    say("# %s looked possible, but: bug: %s" % (typ, log_safe("%s: %s" % (type(e).__name__, e))[:300]))
-                    continue
-                works += 1
-                say("\n# %s: %s%d entries in the next %d days%s" % (typ, "at least " if more else "", n, DISCOVER_DAYS,
-                                                                 ", %d not understood" % errors if errors else ""))
-                if not n:
-                    say("# it answers, but has nothing coming up: does the site itself show any events?")
-                for line in samples:
-                    say("#   " + line)
-                if typ in _MEETING_TYPES or ".municodemeetings.com/" in keys.get("feed_url", ""):
-                    say("# public meetings: best in a calendar of their own (README, \"Supported sources\")")
-                if typ in ("json_feed", "civicplus_calendar"):
-                    say("# check the %s below: remove what you do not want" % ("fields" if typ == "json_feed" else "calendars"))
-                block = toml_source(typ, keys, used)
-                used.append(tomllib.loads("[[calendar]]\n" + block)["calendar"][0]["source"][0]["id"])
-                say(block)
-            if read == 1 and page:       # a home page: its calendar pages are looked at as well
-                todo += list(dict.fromkeys(
-                    x.split("#")[0] for x, text in page_links(page, address) if host_of(x) == host_of(url) and safe_url(x) and
-                    re.search(r"(?i)calendar|event", urllib.parse.urlsplit(x).path + " " + text) and x.split("#")[0] != address and
-                    not re.search(r"(?i)\.(?:css|js|png|jpe?g|gif|svg|pdf|xml|json|ics|woff2?)$", urllib.parse.urlsplit(x).path)))
-        if works > 1:
-            say("\n# %d sources found: when two show the same events take one, normally the first." % works)
-        if not works and not read:
-            say("# %s could not be read, so nothing can be said about it." % log_safe(host_of(url)))
-        elif not works:
-            say("# nothing found on %d page(s) of %s. The address of the events page itself, or of its iCal, RSS or"
-                % (read, log_safe(host_of(url))))
-            say("# JSON feed, gives a better chance; README \"Supported sources\" says what to look for.")
+        for typ, keys, n, samples, errors, more in discover_site(url, cache, args, transport, say, stats):
+            works += 1
+            say("\n# %s: %s%d entries in the next %d days%s" % (typ, "at least " if more else "", n, DISCOVER_DAYS,
+                                                             ", %d not understood" % errors if errors else ""))
+            if not n:
+                say("# it answers, but has nothing coming up: does the site itself show any events?")
+            for line in samples:
+                say("#   " + line)
+            if typ in _MEETING_TYPES or ".municodemeetings.com/" in keys.get("feed_url", ""):
+                say("# public meetings: best in a calendar of their own (README, \"Supported sources\")")
+            if typ in ("json_feed", "civicplus_calendar"):
+                say("# check the %s below: remove what you do not want" % ("fields" if typ == "json_feed" else "calendars"))
+            block = toml_source(typ, keys, used)
+            used.append(source_id(block))
+            say(block)
+    if works > 1:
+        say("\n# %d sources found: when two show the same events take one, normally the first." % works)
+    if not works and not stats["read"]:
+        say("# %s could not be read, so nothing can be said about it." % log_safe(host_of(url)))
+    elif not works:
+        say("# nothing found on %d page(s) of %s. The address of the events page itself, or of its iCal, RSS or"
+            % (stats["read"], log_safe(host_of(url))))
+        say("# JSON feed, gives a better chance; README \"Supported sources\" says what to look for.")
     return 0 if works else 1
+
+
+def source_id(block):
+    """The id of a [[calendar.source]] block."""
+    return tomllib.loads("[[calendar]]\n" + block)["calendar"][0]["source"][0]["id"]
+
+
+# ----------------------------------------------------------------------------------------------
+# setup: ask a few questions and write a config
+def system_timezone():
+    """The IANA name of this computer's time zone, "" when it cannot be told."""
+    name = os.path.realpath("/etc/localtime").partition("/zoneinfo/")[2]
+    try:
+        return name if name and ZoneInfo(name) else ""
+    except (KeyError, ValueError, OSError):
+        return ""
+
+
+class Questions:
+    """The questions of setup on the terminal."""
+
+    def __init__(self, say):
+        """say: prints a line."""
+        self.say = say
+
+    def ask(self, text, default="", check=lambda answer: answer):
+        """The answer to one question, asked again until check(answer) raises no ValueError; returns what check
+        returns. An empty answer is the default."""
+        while True:
+            answer = input("%s%s: " % (text, " [%s]" % default if default else "")).strip() or default
+            try:
+                return check(answer)
+            except ValueError as e:
+                self.say("  %s" % log_safe(e))
+
+    def timezone(self, answer):
+        """A time zone that exists."""
+        try:
+            if answer and ZoneInfo(answer):
+                return answer
+        except (KeyError, ValueError, OSError):
+            pass
+        near = difflib.get_close_matches(answer.replace(" ", "_"), sorted(available_timezones()), 3)
+        raise ValueError("There is no time zone %r. %s" % (answer[:60], "Did you mean %s?" % " or ".join(near) if near else
+                                                           "Write a name like America/New_York or Europe/Berlin."))
+
+    def new_file(self, answer, ending=""):
+        """The full path of a file that is not there yet, in a folder that is and can be written."""
+        path = os.path.abspath(os.path.expanduser(answer)) if answer else ""
+        if not path or os.path.isdir(path) or not path.endswith(ending):
+            raise ValueError("That is not the name of %s file." % ("an " + ending if ending else "a"))
+        if os.path.lexists(path):
+            raise ValueError("%s exists already and stays as it is. Choose another name." % path)
+        folder = os.path.dirname(path)
+        if ending and not os.path.isdir(folder):
+            raise ValueError("The folder %s does not exist. Create it first, or choose another one." % folder)
+        if ending and not os.access(folder, os.W_OK | os.X_OK):
+            raise ValueError("You may not write into the folder %s. Choose another one." % folder)
+        return path
+
+    def pick(self, answer, count):
+        """"1,3" as a list of indexes below count; "all" and "none" too."""
+        if answer.lower() in ("all", "none"):
+            return list(range(count)) if answer.lower() == "all" else []
+        parts = re.split(r"[\s,]+", answer)
+        if not all(re.fullmatch(r"[1-9]\d{0,3}", x) and int(x) <= count for x in parts):
+            raise ValueError("Write numbers from 1 to %d, such as \"1\" or \"1,2\", or \"all\" or \"none\"." % count)
+        return sorted({int(x) - 1 for x in parts})
+
+
+def setup_sources(q, args, transport, cache):
+    """Ask for websites and look at each: the [[calendar.source]] blocks of what was chosen."""
+    blocks, chosen = [], []
+    while True:
+        answer = q.ask("Website %d%s" % (len(blocks) + 1, " (empty: no more)" if blocks else ""))
+        if not answer:
+            if blocks:
+                return blocks
+            q.say("  At least one is needed: the events page of a town, a library or a club, or the calendar link of a team.")
+            continue
+        url = site_address(answer)
+        if not url:
+            q.say("  That is not the address of a website. Copy it from your browser: https://www.example.org/events")
+            continue
+        q.say("  Looking at %s, this can take a minute ..." % host_of(url))
+        found, stats = [], {}
+        for typ, keys, n, samples, _errors, more in discover_site(
+                url, cache, args, transport, lambda text: q.say("  " + hide_private(text).lstrip("\n# ")), stats):
+            found.append((typ, keys))
+            q.say("  %d. %s: %s%d events in the next %d days" % (len(found), typ, "at least " if more else "", n, DISCOVER_DAYS))
+            for line in samples:
+                q.say("       " + line)
+        if not found:
+            q.say("  This site cannot be used: %s" % (
+                "it has no calendar that towncal can read. Look there for a link \"iCal\", \"Subscribe\" or \"RSS\" and try "
+                "its address." if stats["read"] else "towncal could not read it, see above. Check the address."))
+            continue
+        take = [0] if len(found) == 1 else q.ask("  Which ones? Two may show the same events, then take one", "1",
+                                                 lambda x: q.pick(x, len(found)))
+        for n in take:
+            if found[n] in chosen:
+                q.say("  This one is in the calendar already.")
+                continue
+            chosen.append(found[n])
+            blocks.append(toml_source(*found[n], [source_id(b) for b in blocks]))
+            q.say("  Added.")
+
+
+def setup_server(q, name):
+    """Ask for a calendar on a CalDAV server: (lines of [global], the line of [[calendar]], path of the password file)."""
+    def address(answer):
+        """A caldav_url."""
+        check_caldav_url(answer)
+        return answer
+
+    def user_name(answer):
+        """Any text."""
+        if not answer:
+            raise ValueError("A user name is needed.")
+        return answer
+
+    url = q.ask("Address of the server (https://...)", check=address)
+    user = q.ask("User name there", check=user_name)
+    path = q.ask("Path of the new calendar", "/%s/%s/" % (user, name), check_collection_path)
+    q.say("  The password goes into a file that only you can read. It is not asked for here.")
+    secret = q.ask("Password file", "~/.config/towncal/caldav.pass", lambda x: os.path.abspath(os.path.expanduser(x)))
+    return [("caldav_url", url), ("caldav_user", user), ("password_file", secret)], ("collection", path), secret
+
+
+def cmd_setup(args, transport, environ=os.environ, say=functools.partial(print, flush=True)):
+    """Ask for a calendar's name, time zone, websites and place, and write a config for it. An existing file is
+    never changed. 0 = written, 1 = given up, 130 = Ctrl-C; then nothing was written."""
+    q = Questions(say)
+    try:
+        say("This makes the config of one calendar. Nothing is written before the last question; Ctrl-C stops it.\n")
+        config = args.config
+        if os.path.lexists(config):
+            say("There is a config already, it stays as it is: %s" % log_safe(config))
+            config = q.ask("Another file for the new config", check=q.new_file)
+        config = os.path.abspath(os.path.expanduser(config))
+        title = q.ask("Name of the calendar", "Family")
+        name = re.sub(r"[^a-z0-9-]+", "", _slug(title)).strip("-")[:40] or "family"
+        args.timezone = q.ask("Time zone", system_timezone(), q.timezone)
+        say("\nWebsites with events: a town, a library, a school, a club, or the calendar link of a team.")
+        with tempfile.TemporaryDirectory(prefix="towncal-") as cache:
+            blocks = setup_sources(q, args, transport, cache)
+        say("\nWhere the calendar goes:\n  1. a calendar file (.ics) on this computer, nothing else is needed\n"
+            "  2. a CalDAV server that you have (Radicale, Nextcloud ...)")
+        top, secret = [], ""
+        if q.ask("Your choice", "1", lambda x: q.pick(x, 2)[:1]) == [1]:
+            top, place, secret = setup_server(q, name)
+        else:
+            place = ("file", q.ask("Calendar file", "~/%s.ics" % name, lambda x: q.new_file(x, ".ics")))
+        if config != os.path.abspath(default_config_path(environ)):
+            # two configs that name a calendar alike must not share what is remembered about it
+            top.append(("state_dir", os.path.join(default_state_dir(environ) + "-setup", hashlib.sha1(config.encode()).hexdigest()[:12])))
+
+        def lines(pairs):
+            """key = value lines."""
+            return ["%s = %s" % (k, json.dumps(v, ensure_ascii=False).replace("\x7f", "\\u007f")) for k, v in pairs]
+
+        text = "\n".join(
+            ["# made by towncal setup; every setting is in the README, \"Configuration\"", "[global]"] + lines(top) +
+            ["", "[[calendar]]"] + lines([("name", name), ("display_name", title), ("timezone", args.timezone), place]) +
+            ["max_initial_import = 1000   # the first run may write this many events", ""]) + "\n" + "\n\n".join(blocks) + "\n"
+        with tempfile.TemporaryDirectory(prefix="towncal-") as folder:      # what is written must load
+            trial = os.path.join(folder, "towncal.toml")
+            with open(trial, "w", encoding="utf-8") as f:
+                f.write(text)
+            wrong = unknown_keys(load_config(trial))
+            if wrong:
+                raise ValueError(wrong[0])
+        say("\n%s: %d source%s, into %s" % (log_safe(title), len(blocks), "" if len(blocks) == 1 else "s", log_safe(place[1])))
+        if q.ask("Write the config %s? (yes or no)" % log_safe(config), "yes").lower() not in ("y", "yes"):
+            say("Nothing was written.")
+            return 1
+        os.makedirs(os.path.dirname(config), mode=0o700, exist_ok=True)
+        with os.fdopen(os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            f.write(text)
+    except (EOFError, KeyboardInterrupt) as e:
+        say("\nStopped, nothing was written.")
+        return 130 if isinstance(e, KeyboardInterrupt) else 1
+    except (OSError, ValueError) as e:
+        say("Nothing was written: %s" % log_safe(e))
+        return 1
+    command = towncal_command(config, environ)
+    say("Written.\n\nNext:")
+    if secret:
+        if not os.path.exists(secret):
+            say("  (umask 077; cat > %s)   # type the password, Enter, Ctrl-D" % shlex.quote(secret))
+        say("  %s provision       # creates the calendar on the server" % command)
+    say("  %s run --dry-run   # shows what it would write\n  %s run             # writes the calendar" % (command, command))
+    return 0
+
+
+def towncal_command(config, environ=os.environ):
+    """How to call towncal for a config: the name alone for the default one."""
+    return "towncal" if config == default_config_path(environ) else "towncal --config " + shlex.quote(config)
 
 
 def cmd_status(cfg, state, args):
@@ -5880,9 +6276,13 @@ def main(argv=None, transport=None, dav_transport=None, environ=os.environ, log_
     p.add_argument("url", help="the site's events page (or its home page, or a feed)")
     p.add_argument("--timezone", default="America/New_York", help="time zone of the site (default: %(default)s)")
     p.add_argument("--user-agent", default=DEFAULT_USER_AGENT, help="how towncal introduces itself (default: %(default)s)")
+    p = sub.add_parser("setup", help="ask a few questions and write a config for a first calendar")
+    p.add_argument("--user-agent", default=DEFAULT_USER_AGENT, help="how towncal introduces itself (default: %(default)s)")
     args = ap.parse_args(argv)
     if args.cmd == "discover":           # needs no config, no state and no CalDAV server
         return cmd_discover(args, transport)
+    if args.cmd == "setup":
+        return cmd_setup(args, transport, environ)
     for a in ("dry_run", "force", "offline"):
         if not hasattr(args, a):
             setattr(args, a, False)
@@ -5892,16 +6292,19 @@ def main(argv=None, transport=None, dav_transport=None, environ=os.environ, log_
             raise ValueError("no calendar is named %r; there is: %s" % (
                 args.calendar, ", ".join(c["name"] for c in cfg["calendar"])))
     except FileNotFoundError:
-        return config_error(args.config, "there is no such file: copy towncal.example.toml there and edit it, or name "
-                                         "yours with --config FILE")
+        return config_error(args.config, "there is no such file: make one with towncal setup, or copy towncal.example.toml "
+                                         "there and edit it, or name yours with --config FILE")
     except (OSError, ValueError) as e:   # also a TOML error, which names the line
         return config_error(args.config, getattr(e, "strerror", None) or e)
+    command = towncal_command(args.config, environ)
     g = cfg["global"]
     handlers = log_handlers
     if handlers is None:
         handlers = [syslog_handler(g.get("syslog_tag", "towncal"), g.get("syslog_facility", "user"))] \
             if g.get("syslog") and not args.dry_run and args.cmd != "status" else []
     log = Logger(args.dry_run or args.cmd == "status", handlers=handlers)
+    for text in unknown_keys(cfg):
+        log("warn", "config_unknown_key " + text)
     os.makedirs(g["state_dir"], mode=0o700, exist_ok=True)
     state_file = os.path.join(g["state_dir"], "state.json")
     if args.cmd == "status":
@@ -5944,7 +6347,9 @@ def main(argv=None, transport=None, dav_transport=None, environ=os.environ, log_
                         rc = 2
                     continue
                 target = IcsFile(cal["file"], calendar_props(cal), cal["timezone"]) if cal.get("file") else dav
-                r, _counts = sync_calendar(cfg, cal, target, fetcher, state, log, args)
+                report = {}
+                r, counts = sync_calendar(cfg, cal, target, fetcher, state, log, args, report=report)
+                print(result_text(cal, r, counts, report, args, command))
                 rc = max(rc, r)
             if not args.dry_run and not args.offline:      # old copies say nothing about the health of a source
                 state.save()
