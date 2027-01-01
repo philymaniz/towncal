@@ -1,0 +1,103 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//towncal//towncal 0.9.0//EN
+CALSCALE:GREGORIAN
+NAME:Story times
+X-WR-CALNAME:Story times
+X-WR-TIMEZONE:America/Chicago
+X-APPLE-CALENDAR-COLOR:#2E7D32FF
+BEGIN:VTIMEZONE
+TZID:America/Chicago
+BEGIN:STANDARD
+TZOFFSETFROM:-0600
+TZOFFSETTO:-0600
+TZNAME:CST
+DTSTART:20260101T000000
+END:STANDARD
+BEGIN:DAYLIGHT
+TZOFFSETFROM:-0600
+TZOFFSETTO:-0500
+TZNAME:CDT
+DTSTART:20260308T020000
+END:DAYLIGHT
+BEGIN:STANDARD
+TZOFFSETFROM:-0500
+TZOFFSETTO:-0600
+TZNAME:CST
+DTSTART:20261101T020000
+END:STANDARD
+BEGIN:DAYLIGHT
+TZOFFSETFROM:-0600
+TZOFFSETTO:-0500
+TZNAME:CDT
+DTSTART:20270314T020000
+END:DAYLIGHT
+BEGIN:STANDARD
+TZOFFSETFROM:-0500
+TZOFFSETTO:-0600
+TZNAME:CST
+DTSTART:20271107T020000
+END:STANDARD
+BEGIN:DAYLIGHT
+TZOFFSETFROM:-0600
+TZOFFSETTO:-0500
+TZNAME:CDT
+DTSTART:20280312T020000
+END:DAYLIGHT
+BEGIN:STANDARD
+TZOFFSETFROM:-0500
+TZOFFSETTO:-0600
+TZNAME:CST
+DTSTART:20281105T020000
+END:STANDARD
+END:VTIMEZONE
+BEGIN:VEVENT
+UID:7aad2179c5b6e06c314c57a87c1a20df@event-sync
+DTSTAMP:20270101T120000Z
+CREATED:20270101T120000Z
+LAST-MODIFIED:20270101T120000Z
+SEQUENCE:0
+DTSTART;TZID=America/Chicago:20270504T100000
+DTEND;TZID=America/Chicago:20270504T104500
+SUMMARY:Toddler Story Time
+LOCATION:Exampleton Public Library - Children's Room\, 1 Library Lane\, Exa
+ mpleton
+DESCRIPTION:Songs\, rhymes\, and two short books.\n\nWhen: Tuesday\, May 4\
+ , 2027\, 10:00 AM - 10:45 AM\nWhere: Exampleton Public Library - Children'
+ s Room\, 1 Library Lane\, Exampleton\nWebsite: https://library.example.org
+ /event/101\nAges: Ages 1 to 3.\n\nSource:\n- Exampleton Public Library: ht
+ tps://library.example.org/event/101\n\nImported automatically by towncal\;
+  changes made here are overwritten.
+URL;VALUE=URI:https://library.example.org/event/101
+STATUS:CONFIRMED
+TRANSP:TRANSPARENT
+CATEGORIES:Story Time
+X-EVENT-SYNC-KEYS:library:101
+X-EVENT-SYNC-HASH:200a49acf869f4bb1c6734ece57dd4fd
+END:VEVENT
+BEGIN:VEVENT
+UID:eb6e9883b252a950cd0bb234c93e1ed0@event-sync
+DTSTAMP:20270101T120000Z
+CREATED:20270101T120000Z
+LAST-MODIFIED:20270101T120000Z
+SEQUENCE:0
+DTSTART;TZID=America/Chicago:20270513T183000
+DTEND;TZID=America/Chicago:20270513T191500
+SUMMARY:Bedtime Story Time
+LOCATION:Exampleton Public Library - Children's Room\, 1 Library Lane\, Exa
+ mpleton
+DESCRIPTION:Come in your pajamas.\n\nWhen: Thursday\, May 13\, 2027\, 6:30 
+ PM - 7:15 PM\nWhere: Exampleton Public Library - Children's Room\, 1 Libra
+ ry Lane\, Exampleton\nRegistration: Required (opens May 1\, closes May 12)
+ \nRegistration link: https://library.example.org/event/102\nWebsite: https
+ ://library.example.org/event/102\nAges: Ages 3 to 6.\n\nSource:\n- Example
+ ton Public Library: https://library.example.org/event/102\n\nImported auto
+ matically by towncal\; changes made here are overwritten.
+URL;VALUE=URI:https://library.example.org/event/102
+STATUS:CONFIRMED
+TRANSP:TRANSPARENT
+CATEGORIES:Story Time
+X-EVENT-SYNC-KEYS:library:102
+X-EVENT-SYNC-HASH:4c8a4256b3693d8dc4f2dd1833685472
+END:VEVENT
+END:VCALENDAR

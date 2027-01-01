@@ -5,12 +5,144 @@ All notable changes to this project are written down here. The format follows
 [Semantic Versioning](https://semver.org/). The version is written in `towncal.py` (`VERSION`,
 `towncal --version`) and in `pyproject.toml`.
 
+## [0.9.0] - 2027-01-01
+
+### Look at these first
+
+- **If a script reads the plain output of `towncal status` or the exit code of a wrong command line**: move it to
+  `towncal status --json`, whose names stay (["Status for programs"](docs/configuration.md#status-for-programs)), and to
+  the documented exit codes (`towncal --help`): a wrong command line, or none, ends with 3, where it ended with 2, which
+  stands for trouble with the password or the CalDAV server.
+- **If a source has the key `website`**: the link of an entry changes once, to the page of its event. A calendar in
+  which more than `max_changes_per_run` entries change writes nothing. Do a dry run, and compare its counts and its
+  deletes with what you expect. Then, while no scheduled run can start, raise that key of that one calendar only
+  (`max_initial_import` in a first run), run towncal once as usual, and set the key back
+  (["Over the limit"](docs/how-it-works.md#over-the-limit)).
+- **If a `json_feed` has the key `url`**: its name is `feed_url` now. The old name keeps working.
+- **If a `revize_calendar` has the key `keep_uids`**: a run warns about it, and you can take it out. Entries that are in
+  the calendar keep their UIDs.
+
+An update from 0.8.0 to this version was tried with a real Radicale. Every entry kept its UID, also those of Revize. A
+calendar with too many changes wrote nothing at first, and all of them after `max_changes_per_run` was raised.
+
+### Added
+
+- `towncal status --json` prints what `towncal status` knows for a program: for each calendar the last runs and their
+  numbers, and for each source the last good read, the failures, and the events listed and taken.
+- `towncal schedule` keeps the calendars up to date: it shows the line for your crontab, adds it after a "yes", and takes
+  it out again with `--remove`. Other lines of the crontab are never changed. `towncal setup` offers it at the end.
+- `towncal setup` lists the categories of a source and takes only those you choose (`only_category`, or `categories` for
+  `civicplus_calendar`).
+- The commands that `towncal setup` and `towncal run` name for the next step have the full path when the shell would not
+  find `towncal` by its name, as after an installation into a virtual environment or with `python3 towncal.py`.
+- `towncal COMMAND --help` says what the command does, not only its options.
+- `--verbose` for `towncal run` and `towncal provision` shows all log lines on a terminal.
+- `examples/` has three configs to try without a real website: a town, a library, and a team, with made-up feeds and the
+  calendars that they give.
+- `python3 tests/fake_machines.py` starts a fake town and a fake CalDAV server on your computer, which have faults when
+  you tell them to. You can try towncal with them without a website and without a server.
+
+### Changed
+
+- `towncal` without a command lists the commands and names `towncal setup` for a start. It ends with exit code 3, and so
+  does a command line with a mistake. Both ended with 2, which stands for trouble with the password or the CalDAV server.
+- `towncal discover` without `--timezone` takes the time zone of your computer, as `towncal setup` does, and says which
+  one. It took America/New_York before.
+- `towncal status` shows times in the time zone of your computer, not in UTC, and says in plain words what the last
+  finished run did, with its numbers below. For each source it says the same in the same words, with the time it was last
+  read, and names failures only when there are any. **If a script reads its output**: the line `last counts` with JSON and
+  the values `ok=`, `failures=`, `items=`, `kept=`, and `error=` are gone. They are in `towncal status --json`.
+- `towncal run` and `towncal provision` on a terminal show the changes, the result, and the lines `level=warn` and
+  `level=crit`. The lines `level=info` and `level=ok` come back with `--verbose`. Nothing changes when stderr is a file or
+  a pipe, as with cron, or in syslog. **If a script gives towncal a terminal** and reads these lines, add `--verbose`.
+- A run with more changes than the limit says to raise `max_changes_per_run` (`max_initial_import` in the first run) for
+  one run, on the terminal and in the line `too_many_changes`. It named `--force`, which does more than lift the limit.
+- On a terminal one plain line says that towncal reads the sources of a calendar, because a site that asks for pauses can
+  take minutes.
+- The result of a run on a terminal says in plain words what only a hidden line said: that a calendar has no sources in
+  the config, and in a dry run that a calendar is not on the server yet. A run that did nothing because another one is not
+  finished says so as well.
+- The result of a run of a calendar with `mirror_delete` says on a terminal how many entries no source listed and why they
+  stay for now, as in `Listed by no source in this run: 2 entries. They stay for now, because not every source was read.`
+- A dry run on a terminal says for each source how many events it lists and how many are taken, as in
+  `source library: 27 events listed, 5 taken`. An event page that is gone (404 or 410) does not count as listed, as in
+  `towncal status`.
+- A dry run on a terminal ends with a plain sentence. The line with the counters `requests=`, `not_modified=`, and
+  `cache=` comes back with `--verbose`, and is the same as before when stderr is a file or a pipe.
+- The log line `mirror_delete_held` says `no source that was read lists them`, because its number `entries=` has always
+  counted the entries of a source that failed or was skipped as well. It said `no source lists them`.
+- The result of a run, and the last finished run in `towncal status`, count the entries that stay because their source
+  was not reached by themselves, as in `4 kept, source not reached`. Before, such an entry was counted in `as before` or
+  in no number at all. `as before` now counts two kinds: entries whose event was read and found unchanged, and past
+  entries whose event was read again, such as the first day of a fair that is still on. The past ones stay as they are.
+  The numbers of `status --json` and of the `summary` line are as they were.
+- After a source that failed, the result of a run no longer names `--force` as a way to try again. `run --help` says
+  what `--force` does besides, and points to ["Over the limit"](docs/how-it-works.md#over-the-limit).
+- `towncal status` makes no folder. Its help said that it changes nothing, and it made the state folder when there was
+  none.
+- A config error names the calendar and the source, and says whether an id or a calendar name is missing, has wrong
+  characters, or is used twice. An unknown `type` comes with the nearest types, or with the list of all.
+- `url` of a `json_feed` is now called `feed_url`, as in the other feed types. **Nothing has to be changed in a
+  config**: the old name means the same and keeps working. Every run names it once in an info line `config_old_key`, and
+  on a terminal in a plain sentence. The old and the new name together in one source are a config error.
+- `display_name` of a calendar may be left out. The calendar is then shown under its `name`.
+- An entry links to the page of its event, also when the source has the key `website`. That key was the link of every
+  entry before. It is now the link only of an event without a page, and it still gives every event the line `Website:`.
+  In a `json_feed` or `rss_feed` with both keys an event without a link now links to `site_url`. An entry that comes
+  from several sources links to `website` only when none of them has a link for the event itself. In `localist` and
+  `nps_events` a website that the event names still comes first, then its page. Nothing changes without the key
+  `website`, or for an event that only `civicclerk`, `oparl`, `apptegy`, or `revize_calendar` lists.
+  **The first run after this update** writes each entry that gets another link once. A calendar with more than
+  `max_changes_per_run` (60) of them writes nothing and warns `too_many_changes`. What to do then, step by step, is in
+  "Look at these first" above and in ["Over the limit"](docs/how-it-works.md#over-the-limit).
+- `use_description` is no longer a key of `escribe`, `myrec`, `oparl`, `boardbook`, and `nhl_schedule`. They give no
+  description, so it never changed anything there. A config that has it works as before, and a run names it in a warning
+  (`config_unknown_key`).
+- `keep_uids` is no longer a key of `revize_calendar`. It was never in the documentation, and it set the UID of an entry
+  only for an event with a rule for repeating that names no other date. A run names it in a warning
+  (`config_unknown_key`), which also says that an entry that is already in the calendar keeps its UID.
+
+### Documentation
+
+- ["Over the limit"](docs/how-it-works.md#over-the-limit) says step by step what to do when a run wants to change more
+  than the limit, also that no scheduled run may start while the limit is raised, and what `--force` does besides lifting
+  it. Earlier entries of this file told you to run `--force`, and they now name the safer way.
+- `docs/how-it-works.md` says what becomes of an edit by hand in an entry of towncal.
+- The picture of a finished calendar is at the top of the README.
+- The README is shorter: it keeps the way to a first calendar, and installing is described once. The source types are in
+  `docs/sources.md`, the settings with mirror calendars, logging, and CalDAV servers in `docs/configuration.md`, the steps
+  of a run and the safety rules in full in `docs/how-it-works.md`. Messages, help, and the example config name these files.
+- The help and the package description say that the calendar can be a file as well, not only on a CalDAV server.
+- `docs/configuration.md` says what 1.0.0 promises for the config, lists the older names of keys, and says that the
+  `name` of a calendar and the `id` of a source are never changed later, that a source has the filter keys directly in its
+  own table, and how `horizon_days` and `days_ahead` go together.
+- `max_page_bytes` is listed at the three source types that have it. It was called a common key of every source, but a
+  run warned about it at the other types.
+- `docs/configuration.md` lists `website` at every source type that has it, says for which events it is the link of the
+  entry, and tells `website` and `site_url` apart.
+- The table of source types in `docs/configuration.md` names `use_description`, `use_offers`, and `max_feed_bytes` at
+  the types where they were missing.
+- The README has a table ["What it supports"](README.md#what-it-supports), which says for each row how it is known and
+  with which version of towncal a real system or server was last tested, and a list
+  ["What it does not do"](README.md#what-it-does-not-do).
+- `CONTRIBUTING.md` says how a change comes in and how a release is made, and pull requests have a template.
+
+### Fixed
+
+- A feed or a page that fails three times in a row is given up at once. towncal waited 20 more seconds after the last
+  try, although no other try followed.
+- `timeout` in `[global]` takes a part of a second, such as `0.5`. It was cut to 0, and every request failed with
+  "Operation now in progress".
+- `mirror_delete` with `only_venue`: an event of a `civicplus_calendar` was deleted when its dates changed (one became
+  several, several became one, or one moved) in a run in which its page, which names the place, could not be read or
+  was gone. Its entries now stay until the page can be read (info line `place_unknown_kept`).
+
 ## [0.8.0] - 2026-12-31
 
 **The first run after this update** writes the coming games of an `nhl_schedule` source again, because they get a new
 end time. A calendar with more than `max_changes_per_run` (60) of them writes nothing and warns `too_many_changes`.
-Look at `towncal run --dry-run`, then run `towncal run --force` once. To keep the old length set
-`default_duration_minutes = 60`.
+Look at `towncal run --dry-run`, then raise `max_changes_per_run` for one run and set it back
+(["Over the limit"](docs/how-it-works.md#over-the-limit)). To keep the old length set `default_duration_minutes = 60`.
 
 ### Added
 
@@ -46,7 +178,8 @@ Look at `towncal run --dry-run`, then run `towncal run --force` once. To keep th
 path (all changes, and with `mirror_delete` all deletes, that never reached the calendar), with `only_venue`
 (entries of events that moved away from that place), and with `civicplus_calendar` (texts that come back, see
 below). A calendar with more than `max_changes_per_run` of them writes nothing and warns `too_many_changes`. Look at
-`towncal run --dry-run`, then run `towncal run --force` once.
+`towncal run --dry-run`, then raise `max_changes_per_run` for one run and set it back
+(["Over the limit"](docs/how-it-works.md#over-the-limit)).
 
 ### Added
 
@@ -82,7 +215,8 @@ below). A calendar with more than `max_changes_per_run` of them writes nothing a
 
 **The first run after this update** may rewrite many entries once: those of `escribe` (ends) and of feeds
 with an older character set (letters). A calendar with more than `max_changes_per_run` of them writes nothing
-and warns `too_many_changes`; look at `towncal run --dry-run`, then run `towncal run --force` once.
+and warns `too_many_changes`. Look at `towncal run --dry-run`, then raise `max_changes_per_run` for one run and set
+it back (["Over the limit"](docs/how-it-works.md#over-the-limit)).
 A sitemap source of which over 30% of the pages have long been gone (404) holds the deletes of `mirror_delete`
 once for 3 days (`source_suspicious`), because those pages no longer count.
 

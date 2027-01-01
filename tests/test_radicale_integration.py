@@ -4,11 +4,14 @@
 
 Skipped unless the radicale package is installed (pip install radicale). Starts Radicale on a free
 127.0.0.1 port with its own temporary storage and a plain-text users file with a random password,
-then runs provision and two syncs with the made-up fixture sources of test_towncal.py through the
-real HTTP CalDAV client (MKCALENDAR, PROPFIND, REPORT, PUT with If-None-Match / If-Match).
+then runs provision and syncs through the real HTTP CalDAV client (MKCALENDAR, PROPFIND, REPORT,
+PUT with If-None-Match / If-Match, DELETE): additions, updates, deletions with mirror_delete, and a
+feed that fails. The sources are the made-up ones of test_towncal.py and the team of examples/.
 No website is contacted; nothing outside the temporary directory is touched.
 """
+import contextlib
 import importlib.util
+import io
 import os
 import secrets
 import socket
@@ -24,8 +27,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import test_towncal as tt  # noqa: E402
+from test_examples import FEEDS, FIXTURES, read  # noqa: E402
 
 es = tt.es
+TEAM = "https://league.example.org/team-schedule.ics"
 HAVE_RADICALE = importlib.util.find_spec("radicale") is not None
 
 
@@ -103,6 +108,46 @@ class TestRadicale(unittest.TestCase):
 
         with self.assertRaises(es.DavError):                                # stale ETag is refused
             env.client.put(changed[0], after[changed[0]][1], etag=items[changed[0]][0])
+
+    def team(self, name):
+        """A new calendar with mirror_delete on the server, with the four games of examples/feeds."""
+        source = {"id": "otters", "name": "Exampleton Otters", "type": "ics_feed", "feed_url": TEAM}
+        env = tt.Env({TEAM: read(FEEDS, "team-schedule.ics")}, provisioned=False, collection="/towncal/%s/" % name,
+                     mirror_delete=True, filters={}, source=[source])
+        env.client = es.CalDAV(self.url, "towncal", self.password)
+        es.provision(env.cal, env.client, lambda *a: None, False)
+        self.assertEqual(self.sync(env), (0, 4, 0, 0))
+        return env, env.client.list_items(env.cal["collection"])
+
+    def sync(self, env):
+        """(exit code, added, updated, deleted) of one run."""
+        with contextlib.redirect_stderr(io.StringIO()):          # the warning that mirror_delete deletes
+            rc, c = env.run()
+        return rc, c["added"], c["updated"], c["deleted"]
+
+    def test_mirror_delete(self):
+        """A score, a new time, a cancellation, a new game, and one that left the schedule."""
+        env, before = self.team("mirror")
+        env.web.pages[TEAM] = read(FIXTURES, "team-schedule-changed.ics")
+        self.assertEqual(self.sync(env), (0, 1, 3, 1), env.lines)
+        after = env.client.list_items(env.cal["collection"])
+        self.assertEqual((len(after), len(set(before) - set(after)), len(set(after) - set(before))), (4, 1, 1))
+        gone = before[min(set(before) - set(after))][1]
+        self.assertIn("SUMMARY:Otters at Herons", gone)
+        text = "".join(t for _etag, t in after.values())
+        for title in ("Herons at Otters (2-3)", "CANCELLED: Foxes at Otters", "Moles at Otters"):
+            self.assertIn("SUMMARY:" + title, text)
+        self.assertEqual(self.sync(env), (0, 0, 0, 0), env.lines)
+        self.assertEqual(env.client.list_items(env.cal["collection"]), after)
+
+    def test_a_failed_feed_changes_nothing(self):
+        env, before = self.team("failed")
+        for answer in (500, 404, "<html>maintenance</html>", ""):
+            env.web.pages[TEAM] = answer
+            with self.subTest(answer=answer):
+                env.clock.t += 86400                             # after the pause of the failure before
+                self.assertEqual(self.sync(env), (1, 0, 0, 0), env.lines)
+                self.assertEqual(env.client.list_items(env.cal["collection"]), before)
 
     def test_wrong_password_is_refused(self):
         client = es.CalDAV(self.url, "towncal", "wrong-" + self.password)

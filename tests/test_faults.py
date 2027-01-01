@@ -110,7 +110,7 @@ def sources():
             {"games": [mlb(1, day[0] + "T23:00:00Z", day[0])]}, {"games": [mlb(2, day[1] + "T23:00:00Z", day[1])]}]})]),
         "nhl_schedule": ({"team": "HIL"}, [("club-schedule", {"games": [
             nhl(1, day[0] + "T23:00:00Z", day[0]), nhl(2, day[1] + "T23:00:00Z", day[1])]})]),
-        "json_feed": ({"url": SITE + "e.json", "items": "rows", "fields": {"id": "id", "title": "t", "start": "s"}},
+        "json_feed": ({"feed_url": SITE + "e.json", "items": "rows", "fields": {"id": "id", "title": "t", "start": "s"}},
                       [("e.json", {"rows": [{"id": 1, "t": "Concert", "s": day[0]}, {"id": 2, "t": "Lecture", "s": day[1]}]})]),
         "rss_feed": ({"feed_url": SITE + "rss"}, [("rss", rss(*(
             "<title>%s</title><guid>%s</guid><startdate>%sT19:00:00</startdate>" % (t, t, d)
@@ -253,7 +253,7 @@ class TestGrowsTooLong(unittest.TestCase):
         self.assertEqual((rc, c["missing"], len(e.dav.items)), (0, 0, 4))
 
     def test_changes_do_not_reach_the_entries(self):
-        """As the README says: no new date and no cancellation until it is short enough again."""
+        """As docs/configuration.md says: no new date and no cancellation until it is short enough again."""
         def lights(start, end, *more):
             return feed(game(*A), vevent("lights@example.org", "Holiday Lights", "DTSTART;VALUE=DATE:" + start,
                                          "DTEND;VALUE=DATE:" + end, more))

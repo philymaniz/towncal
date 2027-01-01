@@ -166,7 +166,10 @@ def urllib_parse(u):
 # ---------------------------------------------------------------------------------------------
 # in-memory CalDAV server at the HTTP level
 class Dav:
-    def __init__(self):
+    """One calendar. tests/fake_machines.py puts it behind a real socket."""
+
+    def __init__(self, collection=COLL):
+        self.collection = collection
         self.items = {}          # href -> (etag, text)
         self.coll = None         # dict of props or None
         self.down = False
@@ -183,7 +186,7 @@ class Dav:
             return 401, {}, b""
         body = (body or b"").decode()
         if method == "PROPFIND":
-            if path != COLL or self.coll is None:
+            if path != self.collection or self.coll is None:
                 return 404, {}, b""
             c = self.coll
             x = ('<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" '
@@ -211,7 +214,7 @@ class Dav:
             return 207, {}, ('<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:'
                              'ns:caldav">%s</d:multistatus>' % rs).encode()
         if method == "PUT":
-            assert path.startswith(COLL), path
+            assert path.startswith(self.collection), path
             cur = self.items.get(path)
             if headers.get("If-None-Match") == "*" and cur:
                 return 412, {}, b""
@@ -222,7 +225,7 @@ class Dav:
             self.items[path] = (et, body)
             return (204 if cur else 201), {"etag": et}, b""
         if method == "DELETE":           # mirror_delete only
-            assert path.startswith(COLL), path
+            assert path.startswith(self.collection), path
             cur = self.items.get(path)
             if not cur:
                 return 404, {}, b""

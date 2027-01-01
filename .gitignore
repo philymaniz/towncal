@@ -22,3 +22,6 @@ http-cache/
 *.lock
 *.log
 *.ics
+# but not the made-up feeds and calendars of the examples and the tests
+!/examples/**/*.ics
+!/tests/fixtures/*.ics

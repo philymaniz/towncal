@@ -2,7 +2,7 @@
 #
 # Copy it to ~/.config/towncal/towncal.toml (or point --config / $TOWNCAL_CONFIG at it) and
 # replace the made-up town "Exampleton" and every example.org / example.com URL with your own
-# town's sources: see README.md "Your first calendar" and "Supported sources". Delete the example
+# town's sources: see README.md, "Your first calendar", and docs/sources.md. Delete the example
 # sources that you do not replace. Check each site's robots.txt and terms first.
 # Test with:  towncal run --dry-run
 # No secrets in this file: the CalDAV password is in password_file (mode 0600) or in the
@@ -29,7 +29,7 @@ syslog_facility = "user"   # FreeBSD: "daemon" (/var/log/daemon.log), else the l
 name = "exampleton-events"
 collection = "/towncal/exampleton-events/"   # /<user>/<calendar>/ on Radicale; any path on other servers
 # file = "~/exampleton.ics"   # no CalDAV server: a calendar file INSTEAD of collection (then caldav_url,
-#                             # caldav_user and password_file can go too; README "A calendar in a file")
+#                             # caldav_user and password_file can go too; README.md, "A calendar in a file")
 display_name = "Exampleton Events"
 description = "Public community events in Exampleton, synchronized automatically."
 color = "#2E7D32FF"
@@ -41,7 +41,7 @@ max_changes_per_run = 60   # more planned writes -> no writes, warn (run --force
 max_initial_import = 200
 # past_days = 0           # keep the last N days current too (scores added after a game)
 # mirror_delete = false   # SPECIAL CASE: true DELETES entries no source lists any more
-#                         # (only after a run where every source was read fine; see README
+#                         # (only after a run where every source was read fine; see docs/configuration.md,
 #                         # "Mirror calendars"). Leave it off for a town calendar.
 # default_duration_minutes = 60   # an event without an end time; left out: 60, a game of nhl_schedule 150
 rain_date_pattern = '(?i)\s*[-:]?\s*\brain date\b.*$'
@@ -116,7 +116,7 @@ name = "Town of Exampleton"
 type = "civicplus_calendar"
 priority = 10
 base_url = "https://www.example.org"
-website = "https://www.example.org/events"
+website = "https://www.example.org/events"   # a line in the text, the entry links to the page of its event
 organizer = "Town of Exampleton"
 months_ahead = 4
 detail_pages = true
@@ -150,7 +150,7 @@ detail_max_age_hours = 72
 # site_url = "https://hawks.example.com/schedule"
 # keep_alarms = false
 # times_are_local = false     # true: the feed's clock times are right but its time zone is wrong
-#                             # (README "Times that are hours off")
+#                             # (docs/sources.md, "Times that are hours off")
 
 # --- a library on Communico, one branch of it --------------------------------------------------
 # [[calendar.source]]
@@ -169,7 +169,7 @@ detail_max_age_hours = 72
 # base_url = "https://calendar.example.edu"
 # only_category = ['(?i)concert', '(?i)exhibit']
 
-# --- the programs of a national park (your own free API key, README "National parks") -----------
+# --- the programs of a national park (your own free API key: docs/sources.md, "National parks") --
 # [[calendar.source]]
 # id = "acadia"
 # name = "Acadia National Park"
@@ -177,7 +177,7 @@ detail_max_age_hours = 72
 # park_codes = ["acad"]
 # api_key_file = "~/.config/towncal/nps.key"    # chmod 600
 
-# --- a public Google calendar (README "Google calendars") --------------------------------------
+# --- a public Google calendar (docs/sources.md, "Google calendars") ----------------------------
 # [[calendar.source]]
 # id = "garden-club"
 # name = "Exampleton Garden Club"
@@ -227,7 +227,7 @@ detail_max_age_hours = 72
 # team = "BOS"                # baseball: type = "mlb_schedule", team = 111 (the team's number)
 # show_scores = false
 
-# --- general types: an RSS feed, a page with schema.org data, open data (README) ---------------
+# --- general types: an RSS feed, a page with schema.org data, open data (docs/sources.md) ------
 # [[calendar.source]]
 # id = "museum"
 # name = "Exampleton Museum"
@@ -249,7 +249,7 @@ detail_max_age_hours = 72
 # [[calendar.source]]
 # id = "council"
 # name = "Town of Exampleton (meetings)"
-# type = "legistar"           # or "civicclerk", "escribe", "iqm2"; "boardbook" and "oparl" have other keys (README)
+# type = "legistar"           # or "civicclerk", "escribe", "iqm2"; "boardbook" and "oparl" have other keys (docs/configuration.md)
 # client = "exampleton"       # the town's name in the site's address
 # only_title = ['(?i)council', '(?i)school board']    # leave it out to take every board
 # [[calendar.source]]

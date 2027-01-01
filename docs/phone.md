@@ -18,7 +18,7 @@ phone instead; then you need nothing below.
 
 ## 1. Let towncal run by itself
 
-Set up the cron line or the systemd timer of the README, ["Run it regularly"](../README.md#run-it-regularly).
+Run `towncal schedule`, or set up the systemd timer of the README, ["Run it regularly"](../README.md#run-it-regularly).
 Without it the phone reads the same old file every time.
 
 ## 2. Give the file an address
@@ -51,7 +51,8 @@ python3 -m http.server 8000 --directory ~/calendar-test     # http://<address of
 ### Privacy
 
 - Whoever knows the address can read the calendar, and it tells where your family is likely to be, and when. Use
-  `https`, a name that cannot be guessed, and switch off the listing of the folder. Send the address only to those who need it.
+  `https`, a name that cannot be guessed, and switch off the listing of the folder. Send the address only to those who
+  need it.
 - With Google Calendar the events are also stored at Google.
 - When the address got around, rename the file in the config, delete the old one and subscribe again.
 
@@ -83,10 +84,10 @@ So look at the team's own page before you leave for a game on a snowy evening.
 
 ## What was tested
 
-The path above was tried from end to end on Linux with made-up events: towncal wrote the file, a web server served it, and a
-program that subscribes to an address (vdirsyncer 0.21, shown with khal 0.14) read it. Then one game was moved to another day
-and one event was added at the source. After the next `towncal run` and the next read the subscription showed both, without a new
-import and without a double entry.
+The path above was tried from end to end on Linux with made-up events: towncal wrote the file, a web server served it,
+and a program that subscribes to an address (vdirsyncer 0.21, shown with khal 0.14) read it. Then one game was moved to
+another day and one event was added at the source. After the next `towncal run` and the next read the subscription
+showed both, without a new import and without a double entry.
 
 **Not tested:** the iPhone, Google Calendar and ICSx⁵. Their steps are from the makers' instructions, and the times
 from what users report. Corrections are welcome.

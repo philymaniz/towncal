@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 philymaniz
-"""Tests for hostile and half-broken answers, and for README sentences that had no test.
+"""Tests for hostile and half-broken answers, and for sentences of the README and docs/ that had no test.
 
 Run:  python3 -m unittest discover -s tests
 """
@@ -42,7 +42,7 @@ class TestXmlEntities(unittest.TestCase):
 class TestDeepJson(unittest.TestCase):
     def test_json_feed_is_a_source_error(self):
         with self.assertRaisesRegex(es.SourceError, "not JSON"):
-            fetch({"type": "json_feed", "url": "https://x.example/e.json", "fields": {"title": "t", "start": "s"}},
+            fetch({"type": "json_feed", "feed_url": "https://x.example/e.json", "fields": {"title": "t", "start": "s"}},
                   [("e.json", "[" * 100000)])
 
     def test_page_block_is_skipped(self):
@@ -95,7 +95,7 @@ class TestEscapedTags(unittest.TestCase):
         items = [{"id": 1, "title": "&lt;script&gt;alert(1)&lt;/script&gt; Fair <b>bold</b>",
                   "start": "%sT19:00:00" % SOON, "venue": "&lt;img src=x onerror=alert(1)&gt;Hall",
                   "description": "&lt;p&gt;Hi&lt;/p&gt;&lt;svg/onload=a()&gt;"}]
-        occs, _ctx, _c = fetch({"type": "json_feed", "url": "https://x.example/e.json", "fields": {
+        occs, _ctx, _c = fetch({"type": "json_feed", "feed_url": "https://x.example/e.json", "fields": {
             "id": "id", "title": "title", "start": "start", "venue": "venue", "description": "description"}},
             [("e.json", items)])
         self.assertEqual((occs[0].title, occs[0].venue, occs[0].description), ("Fair bold", "Hall", "Hi"))
@@ -115,7 +115,7 @@ class TestEscapedTags(unittest.TestCase):
 class TestReadmeSentences(unittest.TestCase):
     def test_json_path_into_a_list_and_the_other_fields(self):
         items = [{"t": "Fair", "s": "%sT19:00:00" % SOON, "places": [{"name": "Green"}], "price": "$5", "who": "Club"}]
-        occs, _ctx, _c = fetch({"type": "json_feed", "url": "https://x.example/e.json", "fields": {
+        occs, _ctx, _c = fetch({"type": "json_feed", "feed_url": "https://x.example/e.json", "fields": {
             "title": "t", "start": "s", "venue": "places.0.name", "cost": "price", "organizer": "who"}},
             [("e.json", items)])
         self.assertEqual((occs[0].venue, occs[0].cost, occs[0].organizer), ("Green", "$5", "Club"))

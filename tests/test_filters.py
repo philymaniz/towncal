@@ -20,7 +20,7 @@ def rows(*items):
 
 def env(body, mirror=False, filters=None, **source):
     e = Env({FEED: body}, filters=filters or {}, mirror_delete=mirror, source=[
-        dict({"id": "d", "name": "Data", "type": "json_feed", "url": FEED, "fields": FIELDS}, **source)])
+        dict({"id": "d", "name": "Data", "type": "json_feed", "feed_url": FEED, "fields": FIELDS}, **source)])
     return e
 
 
@@ -167,6 +167,60 @@ class TestEntriesThatAreThere(unittest.TestCase):
             e.web.pages[-1][1] = cp_page({25: [cp_li(n, t, "December 12, 2026, 3:00 PM - 8:00 PM") for n, t in ((1, "Concert"), (2, "Lecture"))]})
             _rc, c = faults.run(e, advance_h=30)
             self.assertEqual((c["deleted"], c["added"], len(e.dav.items)), (0, 0, 1), e.lines)       # a new one without a place stays out
+
+    def civicplus(self, *rows):
+        """A mirror calendar for one place and its run: rows = (id, title, date) of the list."""
+        e = faults.world("civicplus_calendar", {"base_url": "https://town.example", "categories": {"25": "Events"}, "months_ahead": 0,
+                                                "detail_max_age_hours": 1, "only_venue": ["Bandstand"]},
+                         [("EID=1", self.PLACE % "Bandstand"), ("EID=2", self.PLACE % "Bandstand"), ("month=12", self.listed(*rows))])
+        self.assertEqual(len(e.dav.items), len(rows), e.lines)
+        return e
+
+    PLACE = ('<div itemprop="description">D</div><ul itemprop="documents"></ul><div><span itemprop="address">'
+             '<span itemprop="streetAddress">%s<br>1 Main St</span></span></div>')
+
+    @staticmethod
+    def listed(*rows):
+        return cp_page({25: [cp_li(n, t, "December %d, 2026, 3:00 PM - 8:00 PM" % d) for n, t, d in rows]})
+
+    def next_run(self, e, *rows, page=503):
+        """The next run with a new list; page: the answer for the page of event 1, of which there is no copy."""
+        shutil.rmtree(os.path.join(e.tmp.name, "cache"))
+        e.web.faults.clear()
+        if page:
+            e.web.faults["EID=1"] = page
+        e.web.pages[-1][1] = self.listed(*rows)
+        return faults.run(e, advance_h=30)[1]
+
+    def test_a_new_key_and_a_page_that_fails_at_once(self):
+        """One date becomes two, two become one, a date moves: the key of the event changes. Its page names the
+        place, so while that cannot be read nothing says that the event left the place."""
+        one, two, moved = ((1, "Concert", 12),), ((1, "Concert", 12), (1, "Concert", 19)), ((1, "Concert", 12), (1, "Concert", 20))
+        for before, after in ((one, two), (two, one), (two, moved)):
+            for page in (503, 404):
+                with self.subTest(before=before, after=after, page=page):
+                    e = self.civicplus(*before)
+                    c = self.next_run(e, *after, page=page)
+                    self.assertEqual((c["deleted"], len(e.dav.items)), (0, len(before)), e.lines)
+                    c = self.next_run(e, *after, page=None)       # the page is back: the calendar shows the list
+                    self.assertEqual([x for x, _t in e.dav.summaries()], ["202612%dT150000" % d for _n, _t, d in after], e.lines)
+
+    def test_a_page_that_fails_holds_only_its_own_event(self):
+        e = self.civicplus((1, "Concert", 12), (2, "Lecture", 13))
+        c = self.next_run(e, (1, "Concert", 12), (1, "Concert", 19))
+        self.assertEqual((c["deleted"], titles(e)), (1, ["Concert"]), e.lines)
+
+    def test_a_page_that_fails_does_not_hold_what_another_filter_takes_out(self):
+        e = self.civicplus((1, "Concert", 12))
+        e.cfg["calendar"][0]["source"][0]["only_times"] = ["mon-fri"]
+        c = self.next_run(e, (1, "Concert", 12), (1, "Concert", 19))
+        self.assertEqual((c["deleted"], e.dav.items), (1, {}), e.lines)
+
+    def test_a_page_that_names_another_place_deletes(self):
+        e = self.civicplus((1, "Concert", 12))
+        e.web.pages[0] = ["EID=1", self.PLACE % "Library"]
+        c = self.next_run(e, (1, "Concert", 12), (1, "Concert", 19), page=None)
+        self.assertEqual((c["deleted"], e.dav.items), (1, {}), e.lines)
 
     def test_a_filter_that_is_new_deletes_nothing(self):
         e = env(self.AFTER)
