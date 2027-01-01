@@ -1,0 +1,117 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//towncal//towncal 0.9.0//EN
+CALSCALE:GREGORIAN
+NAME:Exampleton Events
+X-WR-CALNAME:Exampleton Events
+X-WR-TIMEZONE:America/Chicago
+X-APPLE-CALENDAR-COLOR:#2E7D32FF
+BEGIN:VTIMEZONE
+TZID:America/Chicago
+BEGIN:STANDARD
+TZOFFSETFROM:-0600
+TZOFFSETTO:-0600
+TZNAME:CST
+DTSTART:20260101T000000
+END:STANDARD
+BEGIN:DAYLIGHT
+TZOFFSETFROM:-0600
+TZOFFSETTO:-0500
+TZNAME:CDT
+DTSTART:20260308T020000
+END:DAYLIGHT
+BEGIN:STANDARD
+TZOFFSETFROM:-0500
+TZOFFSETTO:-0600
+TZNAME:CST
+DTSTART:20261101T020000
+END:STANDARD
+BEGIN:DAYLIGHT
+TZOFFSETFROM:-0600
+TZOFFSETTO:-0500
+TZNAME:CDT
+DTSTART:20270314T020000
+END:DAYLIGHT
+BEGIN:STANDARD
+TZOFFSETFROM:-0500
+TZOFFSETTO:-0600
+TZNAME:CST
+DTSTART:20271107T020000
+END:STANDARD
+BEGIN:DAYLIGHT
+TZOFFSETFROM:-0600
+TZOFFSETTO:-0500
+TZNAME:CDT
+DTSTART:20280312T020000
+END:DAYLIGHT
+BEGIN:STANDARD
+TZOFFSETFROM:-0500
+TZOFFSETTO:-0600
+TZNAME:CST
+DTSTART:20281105T020000
+END:STANDARD
+END:VTIMEZONE
+BEGIN:VEVENT
+UID:196cdf736ae3780d1ff93a3cacb5996e@event-sync
+DTSTAMP:20270101T120000Z
+CREATED:20270101T120000Z
+LAST-MODIFIED:20270101T120000Z
+SEQUENCE:0
+DTSTART;TZID=America/Chicago:20270612T170000
+DTEND;TZID=America/Chicago:20270612T210000
+SUMMARY:Exampleton Lantern Fair
+LOCATION:Town Green\, 1 Main Street\, Exampleton
+DESCRIPTION:Lanterns\, food\, and music on the green.\n\nWhen: Saturday\, J
+ une 12\, 2027\, 5:00 PM - 9:00 PM\nWhere: Town Green\, 1 Main Street\, Exa
+ mpleton\nWebsite: https://www.example.org/events/lantern-fair\n\nSources:\
+ n- Town of Exampleton: http://127.0.0.1:8000/town-events.html\n- Exampleto
+ n Chamber of Commerce: https://chamber.example.org/events/lantern-fair\n\n
+ Imported automatically by towncal\; changes made here are overwritten.
+URL;VALUE=URI:https://www.example.org/events/lantern-fair
+STATUS:CONFIRMED
+TRANSP:TRANSPARENT
+X-EVENT-SYNC-KEYS:chamber:h689bdb8cddc1a3e523c5661231bef5fd town:www.exampl
+ e.org/events/lantern-fair
+X-EVENT-SYNC-HASH:d3f4fe6c5437dce93f149d30cca51336
+END:VEVENT
+BEGIN:VEVENT
+UID:aede9ceee984e42ac6b8f776f437edb6@event-sync
+DTSTAMP:20270101T120000Z
+CREATED:20270101T120000Z
+LAST-MODIFIED:20270101T120000Z
+SEQUENCE:0
+DTSTART;TZID=America/Chicago:20270708T190000
+DTEND;TZID=America/Chicago:20270708T203000
+SUMMARY:Concert in the Park: The Placeholders
+LOCATION:Sample Park\, 20 Park Road\, Exampleton
+DESCRIPTION:Bring a chair. Free.\n\nWhen: Thursday\, July 8\, 2027\, 7:00 P
+ M - 8:30 PM\nWhere: Sample Park\, 20 Park Road\, Exampleton\nWebsite: http
+ s://www.example.org/events/concert-placeholders\n\nSource:\n- Town of Exam
+ pleton: http://127.0.0.1:8000/town-events.html\n\nImported automatically b
+ y towncal\; changes made here are overwritten.
+URL;VALUE=URI:https://www.example.org/events/concert-placeholders
+STATUS:CONFIRMED
+TRANSP:TRANSPARENT
+X-EVENT-SYNC-KEYS:town:www.example.org/events/concert-placeholders
+X-EVENT-SYNC-HASH:420e764a224128014c40d54cdab99e81
+END:VEVENT
+BEGIN:VEVENT
+UID:f4e5e8bf4791a7ad998ed5a46c0b7513@event-sync
+DTSTAMP:20270101T120000Z
+CREATED:20270101T120000Z
+LAST-MODIFIED:20270101T120000Z
+SEQUENCE:0
+DTSTART;VALUE=DATE:20270821
+DTEND;VALUE=DATE:20270822
+SUMMARY:Sidewalk Sale
+DESCRIPTION:All shops of Main Street.\n\nWhen: Saturday\, August 21\, 2027 
+ (time not announced)\n\nSource:\n- Exampleton Chamber of Commerce: https:/
+ /chamber.example.org/events/sidewalk-sale\n\nImported automatically by tow
+ ncal\; changes made here are overwritten.
+URL;VALUE=URI:https://chamber.example.org/events/sidewalk-sale
+STATUS:CONFIRMED
+TRANSP:TRANSPARENT
+X-EVENT-SYNC-KEYS:chamber:hd96ea71f3bbb1da739060bbd620d6525
+X-EVENT-SYNC-HASH:42db956bdcbfbd4217cd1062813c14ec
+END:VEVENT
+END:VCALENDAR

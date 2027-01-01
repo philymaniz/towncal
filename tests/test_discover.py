@@ -144,7 +144,7 @@ class TestDiscover(unittest.TestCase):
                 "scotland": part("scotland", ("Christmas Day", "2026-12-25"), ("2nd January", "2027-01-04")),
                 "northern-ireland": part("northern-ireland", ("St Patrick\u2019s Day", "2027-03-17"))}
         found = es.guess_json(url, body)
-        self.assertEqual(found, [("json_feed", {"url": url, "items": k + ".events", "fields": {"title": "title", "start": "date"}})
+        self.assertEqual(found, [("json_feed", {"feed_url": url, "items": k + ".events", "fields": {"title": "title", "start": "date"}})
                                  for k in body])
         for (typ, keys), want in zip(found, (["2026-12-25 Christmas Day", "2027-01-01 New Year\u2019s Day"],
                                              ["2026-12-25 Christmas Day", "2027-01-04 2nd January"],

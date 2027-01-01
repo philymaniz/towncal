@@ -102,7 +102,7 @@ class TestAnyWhenPm(unittest.TestCase):
         item = "<item><title>Council</title><guid>g1</guid><startdate>%s</startdate></item>" % when
         rss = fetch({"type": "rss_feed", "feed_url": "https://x.example/rss"},
                     [("rss", "<rss><channel>%s</channel></rss>" % item)])[0]
-        feed = fetch({"type": "json_feed", "url": "https://x.example/e.json",
+        feed = fetch({"type": "json_feed", "feed_url": "https://x.example/e.json",
                       "fields": {"id": "id", "title": "title", "start": "when"}},
                      [("e.json", [{"id": 1, "title": "Council", "when": when}])])[0]
         for occs in (rss, feed):
@@ -181,7 +181,7 @@ class TestFeedCharacterSet(unittest.TestCase):
 
 
 class TestJsonFeed(unittest.TestCase):
-    SRC = {"type": "json_feed", "url": "https://data.example/r.json?from={today}&to={horizon}", "fields": {
+    SRC = {"type": "json_feed", "feed_url": "https://data.example/r.json?from={today}&to={horizon}", "fields": {
         "id": "event_id", "title": "name", "start": "start", "end": "end", "venue": ["place", "room"],
         "address": "where.address", "category": "tags", "url": "link", "cancelled": "off", "status": "state",
         "registration_url": "book", "description": ["short", "long"], "all_day": "whole"}}
@@ -207,7 +207,7 @@ class TestJsonFeed(unittest.TestCase):
     def test_open_data_shapes(self):
         arcgis = {"features": [{"attributes": {"NAME": "Market", "DAY": 1797181200000, "FROM_T": "9:30 AM", "TO_T": "1 PM"}},
                                {"attributes": {"NAME": "Market", "DAY": 1797786000000, "FROM_T": "", "TO_T": None}}]}
-        src = {"type": "json_feed", "url": "https://gis.example/q", "items": "features", "fields": {
+        src = {"type": "json_feed", "feed_url": "https://gis.example/q", "items": "features", "fields": {
             "title": "attributes.NAME", "start": ["attributes.DAY", "attributes.FROM_T"], "end": ["attributes.DAY", "attributes.TO_T"]}}
         occs, ctx, _c = fetch(src, [("gis.example", arcgis)])
         self.assertEqual(ctx.parse_errors, 0, ctx.logs)
@@ -221,12 +221,13 @@ class TestJsonFeed(unittest.TestCase):
                 fetch(dict(self.SRC, items="features"), [("r.json", body)])
 
     def test_config(self):
-        ok = {"type": "json_feed", "url": "https://data.example/x", "fields": {"title": "t", "start": "s"}}
+        ok = {"type": "json_feed", "feed_url": "https://data.example/x", "fields": {"title": "t", "start": "s"}}
         load_source(ok)
-        load_source({**ok, "url": "https://data.example/x?$where=d%3E%27{today}%27&to={horizon}"})
+        load_source({**ok, "feed_url": "https://data.example/x?$where=d%3E%27{today}%27&to={horizon}"})
         for bad in ({"fields": {"title": "t"}}, {"fields": {"title": "t", "start": "s", "place": "p"}},
                     {"fields": {"title": "t", "start": []}}, {"fields": {"title": "t", "start": 3}},
-                    {"url": "ftp://data.example/x"}, {"url": "https://data.example/{day}"}, {"url": 5}, {"items": 5}):
+                    {"feed_url": "ftp://data.example/x"}, {"feed_url": "https://data.example/{day}"}, {"feed_url": 5},
+                    {"site_url": "https://{today}/"}, {"items": 5}):
             with self.assertRaises(ValueError, msg=bad):
                 load_source({**ok, **bad})
 

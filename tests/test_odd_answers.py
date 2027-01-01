@@ -254,7 +254,7 @@ class TestPageThatFails(unittest.TestCase):
         self.assertEqual(self.total(self.runs(None)[0]), (16, 0))
         for fault in self.FAULTS:
             cost, said = self.runs(fault)
-            first = (1, 0) if fault == 403 else (3, 35)            # it answered: a second try in the same run says the same
+            first = (1, 0) if fault == 403 else (3, 15)            # it answered: a second try in the same run says the same
             self.assertEqual([k for k, (n, _s) in enumerate(cost) if n], [0, 1, 2, 3, 5, 8, 12, 16, 20, 24, 28], fault)
             self.assertEqual((cost[0], set(cost[1:]), said), (first, {(1, 0), (0, 0)}, 2), fault)
             self.assertLessEqual(self.total(cost)[0], 16)
@@ -317,7 +317,7 @@ class TestPageThatFails(unittest.TestCase):
             self.assertLessEqual(late, min(lasted + 1, 24), lasted)
             self.assertEqual(p.get("new", hours=1, max_age=12 * 3600, back_off=True), ("new", 0))
             p.slept.clear()
-            self.assertEqual((p.get(self.SHORT, hours=12, back_off=True)[1], p.slept), (3, [5, 10, 20]))
+            self.assertEqual((p.get(self.SHORT, hours=12, back_off=True)[1], p.slept), (3, [5, 10]))
 
     def test_a_newer_date_in_the_sitemap_asks_at_once(self):
         p = Page()

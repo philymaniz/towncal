@@ -1,0 +1,32 @@
+# A town calendar from two websites: the event page of the town and the feed of its chamber of commerce.
+# Both are made up. README.md in this folder says how to try it.
+
+[global]
+state_dir = "~/towncal-example/state"
+allow_private_hosts = ["127.0.0.1"]          # only because the example is on your own computer
+
+[[calendar]]
+name = "example-town"
+display_name = "Exampleton Events"
+timezone = "America/Chicago"
+file = "~/towncal-example/town.ics"
+match_ignore_words = ["exampleton"]          # the town's name says nothing about an event
+past_days = 3660                             # the made-up events have fixed dates. Leave this out for a real town
+
+[calendar.filters]
+exclude_title = ['(?i)\bmeeting\b', '(?i)\bclosed\b']
+
+[[calendar.source]]
+id = "town"
+name = "Town of Exampleton"
+type = "jsonld_page"
+page_url = "http://127.0.0.1:8000/town-events.html"
+priority = 20                                # an event of both sites gets its texts from this one
+
+[[calendar.source]]
+id = "chamber"
+name = "Exampleton Chamber of Commerce"
+type = "rss_feed"
+feed_url = "http://127.0.0.1:8000/chamber-events.rss"
+date_from = "title"                          # "June 12, 2027: Lantern Fair"
+priority = 10

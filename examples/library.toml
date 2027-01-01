@@ -1,0 +1,21 @@
+# The story times of a library, without its other events. The library is made up.
+# README.md in this folder says how to try it.
+
+[global]
+state_dir = "~/towncal-example/state"
+allow_private_hosts = ["127.0.0.1"]          # only because the example is on your own computer
+
+[[calendar]]
+name = "example-library"
+display_name = "Story times"
+timezone = "America/Chicago"
+file = "~/towncal-example/library.ics"
+past_days = 3660                             # the made-up events have fixed dates. Leave this out for a real library
+
+[[calendar.source]]
+id = "library"
+name = "Exampleton Public Library"
+type = "librarycalendar_json"
+feed_url = "http://127.0.0.1:8000/library-events.json"
+address = "1 Library Lane, Exampleton"
+include_program_types = ["Story Time"]       # leave this line out to take everything

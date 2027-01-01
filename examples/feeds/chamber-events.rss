@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+<channel>
+<title>Exampleton Chamber of Commerce (made up)</title>
+<link>https://chamber.example.org/</link>
+<description>What our members do</description>
+<item>
+<title>June 12, 2027: Lantern Fair</title>
+<link>https://chamber.example.org/events/lantern-fair</link>
+<description>Our members have stands on the green.</description>
+</item>
+<item>
+<title>August 21, 2027: Sidewalk Sale</title>
+<link>https://chamber.example.org/events/sidewalk-sale</link>
+<description>All shops of Main Street.</description>
+</item>
+</channel>
+</rss>

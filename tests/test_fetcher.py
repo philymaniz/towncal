@@ -134,6 +134,32 @@ class TestPost(unittest.TestCase):
         self.assertIn("run deadline", str(cm.exception))
         self.assertEqual(slept, [])
 
+    def test_no_wait_after_the_last_try(self):
+        """A wait is for the try that follows it. There are three tries and the same errors as ever."""
+        no_answer, broken = es.FetchError("network: no answer"), (500, {}, b"")
+        half_a_page = 200, {"content-type": "text/html"}, b"<html><body><p>Fair on"
+        for last, error in ((no_answer, "no answer"), (broken, "status 500"), (half_a_page, "ended before its </html>")):
+            with self.subTest(error=error):
+                slept, asked, clock = [], [], Clock()
+
+                def transport(url, headers, timeout):
+                    if url.endswith("/robots.txt"):
+                        return 404, {}, b""
+                    asked.append(url)
+                    answer = last if len(asked) == 3 or last is no_answer else broken
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+
+                def sleep(seconds):
+                    slept.append(seconds)
+                    clock.t += seconds
+                f = es.Fetcher(tempfile.mkdtemp(dir=BASE.name), UA, transport=transport, sleep=sleep, clock=clock,
+                               min_delay=0)
+                with self.assertRaisesRegex(es.FetchError, error):
+                    f.get("https://www.example.org/events")
+                self.assertEqual((slept, len(asked)), ([5, 10], 3))
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     seen = []

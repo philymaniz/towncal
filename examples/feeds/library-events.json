@@ -1,0 +1,52 @@
+[
+  {
+    "id": 101,
+    "title": "Toddler Story Time",
+    "url": "https://library.example.org/event/101",
+    "start_date": "2027-05-04T10:00:00",
+    "end_date": "2027-05-04T10:45:00",
+    "timezone": "America/Chicago",
+    "branch": {"1": "Exampleton Public Library"},
+    "room": {"3": "Children's Room"},
+    "program_type": {"5": "Story Time"},
+    "age_group": {"2": "Ages 1 to 3"},
+    "description": "<p>Songs, rhymes, and two short books.</p>",
+    "registration_enabled": false,
+    "public": true,
+    "moderation_state": "published"
+  },
+  {
+    "id": 102,
+    "title": "Bedtime Story Time",
+    "url": "https://library.example.org/event/102",
+    "start_date": "2027-05-13T18:30:00",
+    "end_date": "2027-05-13T19:15:00",
+    "timezone": "America/Chicago",
+    "branch": {"1": "Exampleton Public Library"},
+    "room": {"3": "Children's Room"},
+    "program_type": {"5": "Story Time"},
+    "age_group": {"2": "Ages 3 to 6"},
+    "description": "<p>Come in your pajamas.</p>",
+    "registration_enabled": true,
+    "registration_start": "2027-05-01T09:00:00",
+    "registration_end": "2027-05-12T18:00:00",
+    "public": true,
+    "moderation_state": "published"
+  },
+  {
+    "id": 103,
+    "title": "Spreadsheets for Beginners",
+    "url": "https://library.example.org/event/103",
+    "start_date": "2027-05-18T17:00:00",
+    "end_date": "2027-05-18T18:30:00",
+    "timezone": "America/Chicago",
+    "branch": {"1": "Exampleton Public Library"},
+    "room": {"4": "Computer Lab"},
+    "program_type": {"6": "Classes"},
+    "age_group": {"4": "Adults"},
+    "description": "<p>No experience needed.</p>",
+    "registration_enabled": false,
+    "public": true,
+    "moderation_state": "published"
+  }
+]

@@ -1,0 +1,21 @@
+# The schedule of a team from its iCalendar feed. The teams are made up.
+# README.md in this folder says how to try it.
+
+[global]
+state_dir = "~/towncal-example/state"
+allow_private_hosts = ["127.0.0.1"]          # only because the example is on your own computer
+
+[[calendar]]
+name = "example-team"
+display_name = "Exampleton Otters"
+timezone = "America/Chicago"
+file = "~/towncal-example/team.ics"
+mirror_delete = true                         # a game that leaves the schedule leaves the calendar as well
+past_days = 3660                             # the made-up games have fixed dates. For a real team 7 is enough
+
+[[calendar.source]]
+id = "otters"
+name = "Exampleton Otters"
+type = "ics_feed"
+feed_url = "http://127.0.0.1:8000/team-schedule.ics"
+site_url = "https://league.example.org/otters"  # the link of a game that names none

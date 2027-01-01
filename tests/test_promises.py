@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 philymaniz
-"""Promises of the README that no other test held: each of these fails when the line that keeps the
+"""Promises of the README and docs/ that no other test held: each of these fails when the line that keeps the
 promise is broken (found by breaking the lines one at a time).
 
 Run:  python3 -m unittest discover -s tests
@@ -10,6 +10,7 @@ import datetime as dt
 import io
 import json
 import os
+import re
 import tempfile
 import time
 import unittest
@@ -330,7 +331,7 @@ class TestMeetingsAndCommunities(unittest.TestCase):
             self.assertEqual(occs[0].title, want)
 
     def test_json_feed_asks_for_days_ahead(self):
-        src = {"type": "json_feed", "url": "https://x.example/e?from={today}&to={horizon}", "fields": {"title": "t", "start": "s"}}
+        src = {"type": "json_feed", "feed_url": "https://x.example/e?from={today}&to={horizon}", "fields": {"title": "t", "start": "s"}}
         for over, want in (({}, "from=2026-12-08&to=2027-04-07"), ({"days_ahead": 7}, "from=2026-12-08&to=2026-12-15")):
             calls = fetch({**src, **over}, [("/e?", [{"t": "Fair", "s": "2026-12-10"}])])[2]
             self.assertTrue(calls[0][0].endswith(want), calls[0][0])
@@ -596,7 +597,7 @@ class TestCommandLine(unittest.TestCase):
         n = len(self.web.calls)
         _rc, out, _err = self.main("status")
         self.assertIn("host feeds.example.org asked us to wait until", out)
-        self.assertIn("failures=1", out)
+        self.assertIn(": not read yet, 1 failed try (the site answered 429: too many requests)", out)
         self.assertEqual(self.main("run")[0], 0)             # skipped: not its turn yet
         rc, _out, err = self.main("run", "--force")          # its turn, but the site asked us to wait
         self.assertEqual((rc, "asked us to wait" in err), (1, True), err)
@@ -608,6 +609,61 @@ class TestCommandLine(unittest.TestCase):
         self.assertIn("LAST RUN BLOCKED: 1 planned changes", self.main("status")[1])
         self.assertEqual(self.main("run", "--force", cal="max_initial_import = 0")[0], 0)
         self.assertNotIn("BLOCKED", self.main("status")[1])
+
+    def test_status_for_programs(self):
+        """status --json: the names of docs/configuration.md and no others, before a run and after good and bad ones."""
+        def status(**config):
+            """What it prints, as a program reads it."""
+            rc, out, _err = self.main("status", "--json", **config)
+            self.assertEqual(rc, 0)
+            return json.loads(out)
+        source = {"id": "team", "last_ok": None, "failures": 0, "items": None, "kept": None, "error": None,
+                  "next_try": None}
+        town = {"name": "town", "target": self.dir + "/town.ics", "last_attempt": None, "last_success": None,
+                "caldav_failures": None, "blocked_changes": 0, "last_counts": {}, "sources": [source]}
+        self.assertEqual(status(), {"format": 1, "calendars": [town], "hosts": []})
+        self.main("run", cal="max_initial_import = 0")
+        self.assertEqual(status()["calendars"][0]["blocked_changes"], 1)
+        self.main("run")
+        good = status()["calendars"][0]
+        time_of = r"\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\Z"
+        for value in (good["last_attempt"], good["last_success"], good["sources"][0]["last_ok"]):
+            self.assertRegex(value, time_of)
+        self.assertEqual(good["sources"], [dict(source, items=1, kept=1, last_ok=good["sources"][0]["last_ok"])])
+        counts = good["last_counts"]
+        self.assertEqual((good["blocked_changes"], counts["added"], counts["sources_ok"]), (0, 1, 1))
+        self.web.pages[FEED] = 429
+        self.assertEqual(self.main("run")[0], 1)
+        bad = status()
+        team = bad["calendars"][0]["sources"][0]
+        self.assertEqual((team["failures"], team["items"], team["kept"], team["last_ok"]),
+                         (1, 1, 1, good["sources"][0]["last_ok"]))
+        self.assertIn("429", team["error"])
+        self.assertRegex(team["next_try"], time_of)
+        self.assertEqual([h["host"] for h in bad["hosts"]], ["feeds.example.org"])
+        self.assertRegex(bad["hosts"][0]["blocked_until"], time_of)
+        # damaged values are not known, and what is printed stays JSON
+        with open(self.dir + "/state/state.json", "w", encoding="utf-8") as f:
+            f.write('{"calendars": {"town": {"last_attempt": 5, "last_plan_blocked": "x", '
+                    '"last_summary": {"added": NaN, "held": 2}, "sources": {"team": {"last_ok": [], "last_kept": "x", '
+                    '"next_try": 1e300}}}}}')
+        self.assertEqual(status(), {"format": 1, "calendars": [dict(town, last_counts={"held": 2})], "hosts": []})
+
+    def test_status_for_programs_ends_as_before(self):
+        self.assertEqual(self.main("status", "--json", "--calendar", "town")[0], 0)
+        rc, out, err = self.main("status", "--json", "--calendar", "other")
+        self.assertEqual((rc, out, "no calendar is named" in err), (3, "", True))
+        rc, out, err = self.main("status", "--json", src='unknown = 1')          # a warning does not stand in the JSON
+        self.assertEqual((rc, json.loads(out)["format"], "config_unknown_key" in err), (0, 1, True))
+
+    def test_the_names_of_status_for_programs_are_documented(self):
+        with open(os.path.join(os.path.dirname(es.__file__), "docs", "configuration.md"), encoding="utf-8") as f:
+            part = f.read().split("\n## Status for programs\n")[1].split("\n## ")[0]
+        data = json.loads(self.main("status", "--json")[1])
+        calendar, = data["calendars"]
+        names = [*data, *calendar, *calendar["sources"][0], "host", "blocked_until"]
+        self.assertEqual(set(names), {n for row in part.splitlines() if row.startswith("| `")
+                                      for n in re.findall(r"`(\w+)`", row.split(" | ")[0])})
 
     def test_a_calendar_that_is_switched_off(self):
         rc, out, _err = self.main("run", cal="enabled = false")

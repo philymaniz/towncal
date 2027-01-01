@@ -8,6 +8,7 @@ Run:  python3 -m unittest discover -s tests
 import contextlib
 import functools
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -95,8 +96,67 @@ class TestResults(unittest.TestCase):
         with open(self.dir + "/family.ics") as f:
             self.assertEqual(f.read(), before)
         self.pages[FEED] = one_game(2)
-        rc, out, err = self.run_main("--force")         # the way back that the text names
+        rc, out, err = self.run_main("--force")         # it asks a source that has a pause at once
         self.assertEqual((rc, self.summary(err)[0]), (0, "ok"), out)
+
+    def test_the_hint_after_a_failed_source_does_not_name_force(self):
+        """--force does more than ask at once, so the end of a run does not lead there."""
+        self.pages[OTHER] = 503
+        for argv, asked in ((["--dry-run"], "Not read:"), ([], "Not read:"), ([], "Not asked:")):
+            out = self.run_main(*argv, urls=(FEED, OTHER))[1]
+            self.assertIn(asked, out)
+            self.assertIn("To try again: ", out)
+            self.assertNotIn("--force", out)
+        self.assertRegex(out, r"To try again: .* run --calendar family after \d\d:\d\d[^,\n]*\n?$")
+
+    def test_entries_of_a_source_that_is_down_are_counted_by_themselves(self):
+        """"as before" is what was read and found unchanged. Team 2 has one entry of its own."""
+        self.assertIn(": 3 events added, 0 changed, 0 as before.\n", self.run_main(urls=(FEED, OTHER))[1])
+        self.assertIn(": 0 events added, 0 changed, 3 as before.\n", self.run_main(urls=(FEED, OTHER))[1])
+        self.pages[OTHER] = 503
+        kept = "0 events added, 0 changed, 2 as before, 1 kept, source not reached."
+        self.assertIn("nothing written: " + kept.replace("events added", "events would be added"),
+                      self.run_main("--dry-run", urls=(FEED, OTHER))[1])
+        rc, out, err = self.run_main(urls=(FEED, OTHER))             # the source failed
+        self.assertIn("Our Family: " + kept, out)
+        self.assertEqual(self.summary(err)[1]["held"], "0")          # the line for programs is as it was
+        rc, out, err = self.run_main(urls=(FEED, OTHER))             # it has its pause
+        self.assertEqual((rc, self.summary(err)[1]["sources_skipped"]), (0, "1"))
+        self.assertIn("Our Family: " + kept, out)
+
+    def test_an_entry_of_two_sources_of_which_one_is_down_is_kept_and_not_as_before(self):
+        self.pages = {FEED: one_game(2), OTHER: one_game(1)}          # both list the first game
+        self.assertIn(": 2 events added", self.run_main(urls=(FEED, OTHER))[1])
+        self.pages[OTHER] = 503
+        out, err = self.run_main(urls=(FEED, OTHER))[1:]
+        self.assertIn(": 0 events added, 0 changed, 1 as before, 1 kept, source not reached.\n", out)
+        self.assertEqual(self.summary(err)[1]["held"], "1")
+
+    def test_status_counts_them_as_the_run_did_and_its_json_has_the_same_names(self):
+        self.run_main(urls=(FEED, OTHER))
+        conf = os.path.join(self.dir, "c.toml")
+
+        def status(*argv):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(es.main(["--config", conf, "status", *argv], environ={}), 0)
+            return out.getvalue()
+        before = json.loads(status("--json"))["calendars"][0]
+        self.pages[OTHER] = 503
+        self.run_main(urls=(FEED, OTHER))
+        self.assertIn("last finished run: 0 events added, 0 changed, 2 as before, 1 kept, source not reached; "
+                      "1 source was not read\n", status())
+        after = json.loads(status("--json"))["calendars"][0]
+        self.assertEqual((list(after), list(after["last_counts"])), (list(before), list(before["last_counts"])))
+
+    def test_the_help_of_force_says_what_else_it_does(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit), \
+                mock.patch.dict(os.environ, {"COLUMNS": "1000"}):
+            es.main(["run", "--help"], environ={})
+        text = " ".join(out.getvalue().split()).split("--force ", 1)[1].split(" --offline")[0]
+        for words in ("far fewer events", "back-off", "docs/how-it-works.md", '"Over the limit"'):
+            self.assertIn(words, text)
 
     def test_total_failure_of_several_sources(self):
         self.pages = {FEED: OSError("no route"), OTHER: "<html>maintenance</html>"}
@@ -130,7 +190,9 @@ class TestResults(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("level=warn too_many_changes", err)
         self.assertIn("nothing was written, 2 changes at once are more than the limit of 1", out)
-        self.assertIn(self.retry + " --force", out)
+        self.assertIn(self.retry + " --dry-run\n", out)
+        self.assertIn("raise max_initial_import of this calendar in the config to 2 or more for one run", out)
+        self.assertEqual(self.run_main(more="max_initial_import = 2")[0], 0)
 
     def test_calendar_that_cannot_be_written(self):
         rc, out, err = self.run_main(target='file = "%s/none/family.ics"')

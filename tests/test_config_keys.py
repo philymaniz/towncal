@@ -154,14 +154,15 @@ class TestKnownKeys(unittest.TestCase):
     def test_every_source_type(self):
         self.assertEqual(set(es.SOURCE_KEYS), set(es.ADAPTERS))
         # what the shared iCalendar code reads and revize_calendar does not hand on from the config
-        not_used = {"revize_calendar": {"feed_url", "site_url", "keep_alarms"}}
+        not_used = {"revize_calendar": {"feed_url", "site_url", "keep_alarms", "keep_uids"},
+                    **{typ: {"use_description"} for typ in NO_DESCRIPTION}}
         for typ, adapter in es.ADAPTERS.items():
             got = self.keys_read(adapter.__name__, "src", set()) - es.SOURCE_COMMON - not_used.get(typ, set())
             self.assertEqual(got, set(es.SOURCE_KEYS[typ]), typ)
             self.assertLessEqual(set(es.REQUIRED_KEYS[typ]), es.SOURCE_KEYS[typ], typ)
 
     def test_global_and_calendar(self):
-        """Every key that the code reads from [global] or a calendar is known, and the README has them all."""
+        """Every key that the code reads from [global] or a calendar is known, and docs/configuration.md has them all."""
         code = read("towncal.py")
         for name, known in (("g", es.GLOBAL_KEYS), ("cal", es.CALENDAR_KEYS), ("c", es.CALENDAR_KEYS)):
             for fn in ("sync_calendar", "main", "load_config", "build_entry", "calendar_props", "check_calendar_file"):
@@ -169,17 +170,18 @@ class TestKnownKeys(unittest.TestCase):
                 if name == "g" and fn == "build_entry":          # there g is a group
                     continue
                 self.assertLessEqual(set(re.findall(r'\b%s(?:\.get\(|\[)"(\w+)"' % name, part)), known, (name, fn))
-        readme = read("README.md")
+        page = read("docs/configuration.md")
         for key in es.GLOBAL_KEYS | es.CALENDAR_KEYS - {"filters", "source"} | es.ALL_FILTER_KEYS | es.SOURCE_COMMON | \
                 frozenset().union(*es.SOURCE_KEYS.values()):
-            self.assertRegex(readme, r"`(?:\[calendar\.source\.)?%s\b" % key)
+            self.assertRegex(page, r"`(?:\[calendar\.source\.)?%s\b" % key)
 
-    def test_the_example_and_every_block_of_the_readme(self):
+    def test_the_example_and_every_block_of_the_readme_and_docs(self):
         example = read("towncal.example.toml")
         # the blocks and keys that are commented out count too: people take the "#" away
         on = "\n".join(re.sub(r"^# ?", "", x) if re.match(r"# ?(?:\[|\w+ = )", x) else x for x in example.split("\n"))
         on = re.sub(r"(?m)^(file|password_env|mirror_delete) = .*$", "", on)
-        blocks = re.findall(r"(?ms)^```toml\n(.*?)^```", read("README.md"))
+        pages = [read(x) for x in ("README.md", "docs/sources.md", "docs/configuration.md", "docs/how-it-works.md")]
+        blocks = re.findall(r"(?ms)^```toml\n(.*?)^```", "\n".join(pages))
         self.assertGreaterEqual(len(blocks), 4)
         for text in [example, on] + blocks:
             got = tomllib.loads(text)
@@ -195,6 +197,21 @@ class TestKnownKeys(unittest.TestCase):
                 for s in c["source"]:
                     s.setdefault("id", "x")
             self.assertEqual(es.unknown_keys(got), [], text[:200])
+
+
+# types that read use_description in the shared code and never have a description
+NO_DESCRIPTION = ("escribe", "myrec", "oparl", "boardbook", "nhl_schedule")
+
+
+class TestKeysInTheDocumentation(unittest.TestCase):
+    def test_the_row_of_a_type_names_every_key_of_the_type(self):
+        part = read("docs/configuration.md").split("\n## `[[calendar.source]]`\n")[1].split("\n## ")[0]
+        rows = [x.split(" | ", 1) for x in part.splitlines() if x.startswith("| `")]
+        for typ, keys in es.SOURCE_KEYS.items():
+            row, = [text for names, text in rows if "`%s`" % typ in names]
+            for key in sorted(keys):
+                with self.subTest(typ, key=key):
+                    self.assertTrue(re.search(r"`(\[calendar\.source\.)?%s\b" % key, row), "not in the row")
 
 
 if __name__ == "__main__":
