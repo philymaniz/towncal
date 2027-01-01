@@ -21,6 +21,7 @@ What [towncal](../README.md) does in a run, step by step, and the rules that it 
 3. **Filter** with the title and category regexes of the config.
 4. **Merge**: the same event published by several sources (same day, similar title, times within
    3 hours, places that share a significant word or one side without a place) becomes one entry.
+   A place from the config of an `ics_feed` never speaks against a named one, and the named one goes before it.
    The source with the highest `priority` (usually the organizer) wins for each field; the others
    fill in what is missing. Two same-title sessions at different venues stay two entries. An
    event is matched to an entry already in the calendar the same way. Each merge is logged as an

@@ -5,6 +5,11 @@ database, no Docker.
 
 ![A finished calendar: games, story times and town events of one month](docs/family-calendar.png)
 
+I built towncal because I was tired of checking separate websites and juggling different calendars for
+town events, the rec hockey teams I play on, and the NHL teams I follow. I wanted everything to update
+automatically in my self-hosted Radicale calendars, so my wife and I could see what was coming up on our
+phones.
+
 ## Quick start
 
 Five minutes, no calendar server, no account. You need Linux, a BSD or macOS with Python 3.11 or newer, and git
@@ -90,7 +95,9 @@ and all the games are in one calendar (or one calendar each), for you, your fami
 teammates to subscribe to. Set `past_days` and the final score added to a game's title still
 arrives after the game; switch on `mirror_delete` and a game that is removed or rescheduled does
 not linger (see ["Supported sources"](docs/sources.md) and
-["Mirror calendars"](docs/configuration.md#mirror-calendars-mirror_delete)).
+["Mirror calendars"](docs/configuration.md#mirror-calendars-mirror_delete)). If your league or rink publishes only one
+calendar with every team's games, towncal takes out those of your team (see
+["One team out of a shared calendar"](docs/sources.md#one-team-out-of-a-shared-calendar)).
 
 - One Python file, standard library only (Python 3.11+), POSIX (Linux, BSD, macOS).
 - Tested on Linux and FreeBSD, and with four CalDAV servers (see "What it supports").
@@ -118,9 +125,9 @@ websites and feeds are in ["Supported sources"](docs/sources.md).
 | | Supported | How it is known |
 |---|---|---|
 | Python | 3.11, 3.12, 3.13, 3.14, 3.15 | The automatic tests run on each of them, for every push and pull request |
-| Operating system | Ubuntu | The automatic tests. Also a run of all tests with a real Radicale on Ubuntu 24.04 with each of these Python versions: towncal 0.6.0 |
+| Operating system | Ubuntu | The automatic tests. Also a run of all tests with a real Radicale on Ubuntu 24.04: towncal 0.10.0 with Python 3.12, and 0.6.0 with each of these Python versions |
 | Operating system | FreeBSD 15 | A run of all tests with a real Radicale on Python 3.12: towncal 0.7.0. Regular runs from cron: 0.7.0 and 0.8.0 |
-| CalDAV server | Radicale | A run of all tests with the real server: towncal 0.6.0 on Ubuntu, and 0.7.0 on FreeBSD |
+| CalDAV server | Radicale | A run of all tests with the real server: towncal 0.10.0 on Ubuntu with Python 3.12, and 0.7.0 on FreeBSD |
 | CalDAV server | Nextcloud, Baïkal, Xandikos | A run of `tests/test_own_server.py` against the real server, on Ubuntu: towncal 0.7.0, shortly before its release |
 
 The versions of the servers and their settings are in ["CalDAV servers"](docs/configuration.md#caldav-servers).

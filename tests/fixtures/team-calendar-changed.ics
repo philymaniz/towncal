@@ -1,6 +1,6 @@
 BEGIN:VCALENDAR
 VERSION:2.0
-PRODID:-//towncal//towncal 0.9.0//EN
+PRODID:-//towncal//towncal 0.10.0//EN
 CALSCALE:GREGORIAN
 NAME:Exampleton Otters
 X-WR-CALNAME:Exampleton Otters

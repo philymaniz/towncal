@@ -23,7 +23,7 @@ it finds nothing, open the site's events page and look at the URL and the page s
 | `civicplus_calendar` | CivicPlus municipal websites | The calendar is at `https://<town site>/Calendar.aspx`; the filter list shows the calendars (each has a `CID` number, visible in the URL when you pick one, e.g. `Calendar.aspx?CID=25`). Set `base_url` to the site's root and list the wanted calendars under `[calendar.source.categories]` as `CID = "name"`. towncal reads the month list views (`Calendar.aspx?CID=..&view=list&month=..&year=..`) and, with `detail_pages = true`, each event's detail page for the place, address and description. Leave out the meeting and holiday calendars. |
 | `jsonld_sitemap` | Any site whose event pages carry schema.org `Event` data (Wix event pages, many WordPress and Squarespace sites) | View the source of one event page and look for `<script type="application/ld+json">` with `"@type": "Event"`. Then find the sitemap that lists the event pages: start at `https://<site>/sitemap.xml` (often an index; on Wix it is `event-pages-sitemap.xml`). Set `sitemap_url` to it. Pages are refetched only when the sitemap's `lastmod` changes or after `page_max_age_hours`. |
 | `tribe_events` | WordPress with The Events Calendar (StellarWP) | `https://<site>/wp-json/tribe/events/v1/events` returns JSON. Set `base_url` to the site's root. Some sites label local times as UTC; keep `times_are_local = true` unless the times come out wrong. |
-| `ics_feed` | Any plain iCalendar (`.ics`) subscription feed: sports schedules, school calendars, club calendars | The "subscribe" or "add to calendar" link of the site (`webcal://` becomes `https://`). Set `feed_url`. Each VEVENT becomes an entry: start and end (time zones, UTC, all-day dates; an all-day event over several days becomes one entry per day), title, place, link, description and `STATUS:CANCELLED`. Repeating events (RRULE) are expanded inside the horizon; see below. |
+| `ics_feed` | Any plain iCalendar (`.ics`) subscription feed: sports schedules, school calendars, club calendars | The "subscribe" or "add to calendar" link of the site (`webcal://` becomes `https://`). Set `feed_url`. For one team out of a calendar with many, see ["One team out of a shared calendar"](#one-team-out-of-a-shared-calendar). Each VEVENT becomes an entry: start and end (time zones, UTC, all-day dates; an all-day event over several days becomes one entry per day), title, place, link, description and `STATUS:CANCELLED`. Repeating events (RRULE) are expanded inside the horizon; see below. |
 | `librarycalendar_json` | LibraryMarket LibraryCalendar (many public libraries) | **Refused by the platform by default:** its robots.txt (seen December 2026, the same file at each of the few sites looked at) lets in named search engines and link previews only, and towncal obeys it, so expect this type to fail with "robots.txt disallows". It works only for a library whose robots.txt permits it. Event pages look like `https://<name>.librarycalendar.com/event/<id>` (or the library's own domain). The JSON feed is `/events/feed/json` on the same host. Set `feed_url`, and `include_program_types` to the program types you want (the names shown in the site's filter). |
 | `communico` | Communico (public libraries) | The events page is at `https://<name>.libnet.info/events`. Set `base_url` to `https://<name>.libnet.info`. For one branch only: `only_venue = ['(?i)^north branch']`. |
 | `bibliocommons` | BiblioCommons (public libraries) | The events page is at `https://<client>.bibliocommons.com/events`. Set `client`. A big library has hundreds of events a week: use `only_venue` for your branch and a small `days_ahead`. Some libraries refuse programs; leave those alone. |
@@ -128,6 +128,93 @@ working key only this source fails. A tour at 10 and at 2 becomes two entries a 
 hundreds of them a week: use `only_title`, `only_category` or a small `days_ahead`. The categories are
 the park's event types ("Guided Tour", "Talk"); the filters also see its tags. The contact person of
 an event is not copied.
+
+## One team out of a shared calendar
+
+A league, a rink, or a school often publishes one calendar with the games of every team. Your calendar program can
+subscribe to it, but then it shows all of them. towncal reads the same feed, takes only the games of your team, and
+keeps them up to date in a calendar that holds nothing else. A calendar of its own for the team is usually best: you can
+switch it on and off, give it a color, and share it with your teammates.
+
+**It fits** when the calendar has an iCalendar address for subscribing, and when the titles name the teams, as in
+`River Otters Vs Mud Newts`.
+
+**It does not fit** when the titles say only "League game" or "Home team Vs away team", because then nothing tells your
+team's games from the others. It is not needed when the league gives each team a feed of its own. Take that feed without
+a filter.
+
+This example takes the games of the River Otters from the calendars of two divisions. All names are made up:
+
+```toml
+[[calendar]]
+name = "river-otters"
+display_name = "River Otters"
+timezone = "America/New_York"
+file = "~/river-otters.ics"                  # or collection = "/you/river-otters/" on a CalDAV server
+default_duration_minutes = 90
+match_ignore_words = ["river", "otters", "vs"]
+
+[[calendar.source]]
+id = "north"
+name = "Exampleton League, North Division"
+type = "ics_feed"
+feed_url = "https://calendar.example.org/north.ics"
+only_title = ['(?i)\briver\s+otters\b']
+venue = "Example Ice Rink"
+address = "1 Rink Road, Exampleton"
+
+[[calendar.source]]
+id = "south"
+name = "Exampleton League, South Division"
+type = "ics_feed"
+feed_url = "https://calendar.example.org/south.ics"
+only_title = ['(?i)\briver\s+otters\b']
+venue = "Example Ice Rink"
+address = "1 Rink Road, Exampleton"
+```
+
+| Key | What it does here |
+|---|---|
+| `name`, `display_name` | The short name that towncal knows the calendar by, which never changes, and the name that you see |
+| `timezone` | Your time zone. Such feeds often give the times in UTC, and towncal turns them into yours |
+| `file` or `collection` | Where the calendar is written |
+| `default_duration_minutes` | The length of a game for which the feed gives no end. An end in the feed always wins |
+| `match_ignore_words` | The words of your team's name, in small letters, and `vs`. Needed with two or more sources: two games on one evening that differ only in the opponent look alike, and without this towncal can take them for one game. With it only the opponents are compared |
+| `id`, `name` of a source | The short name of the source, which never changes, and the name that the entries show |
+| `type`, `feed_url` | An iCalendar feed, and its address |
+| `only_title` | Only titles that match are taken. `(?i)` makes capital and small letters the same, `\b` is the edge of a word, and `\s+` is one or more blanks. Words around the name do no harm, such as "Playoffs 1 River Otters Vs 4 Mud Newts". If the league sometimes writes the name another way, add that as a second pattern: `['(?i)\briver\s+otters\b', '(?i)\briver\s+oters\b']` |
+| `venue`, `address` | The place of a game for which the feed names none. Beside a place that another feed names for the same game it does not count: the named one is taken. Two places here without a word in common keep games of the same title and time apart, so give every source that can list the same game the same place, as above. Leave them out when the league plays in several places and does not say where |
+
+Leave out the second source when your team plays in one calendar only. If the shared calendar is a public Google
+calendar, read ["Google calendars"](#google-calendars) first: such an address needs one more key, and that is your
+decision.
+
+Do a dry run and compare the games with the league's page:
+
+```
+towncal run --dry-run --calendar river-otters
+```
+
+An empty list can be right, because many leagues enter their games only a week or two ahead. The line `source` of
+`towncal run --dry-run --verbose` says how many events the feed has and how many were taken.
+
+**What you see when something changes**
+
+- **A game moves:** its entry moves, when the league changes the event. When the league deletes the event and enters a
+  new one, the new game is added, and the old entry stays (see the point below on a game that is gone from the
+  feed). If both are on the same day, within three hours, and against the same opponent, the old entry becomes the new
+  one. That rule is a guess: two real games against one opponent on one evening can be taken for one moved game, or for
+  one game that two sources list. No setting changes the three hours, and `match_ignore_words` only keeps games against
+  different opponents apart. A new event that names another place than the feed named before is added as a game of its
+  own, unless that place was exactly the one of `venue` and `address`.
+- **A game is cancelled:** the entry stays and is marked as cancelled, when the feed says so or the title has the word
+  "cancelled". A title without that word gets `CANCELLED: ` in front. With the word "postponed" in the title the entry
+  is marked as postponed, which is "tentative" in a calendar.
+- **A game is gone from the feed:** the entry stays, because towncal deletes nothing by itself. If the calendar should
+  show exactly what the league lists, set `mirror_delete = true`, and read
+  ["Mirror calendars"](configuration.md#mirror-calendars-mirror_delete) before you do.
+- **A game was entered as a repeating event:** each date is an entry of its own, and the filter looks at the title of
+  each date. See ["Repeating events in ics_feed"](#repeating-events-in-ics_feed).
 
 ## Google calendars
 

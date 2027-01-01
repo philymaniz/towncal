@@ -5,6 +5,40 @@ All notable changes to this project are written down here. The format follows
 [Semantic Versioning](https://semver.org/). The version is written in `towncal.py` (`VERSION`,
 `towncal --version`) and in `pyproject.toml`.
 
+## [0.10.0] - 2027-01-01
+
+### Look at these first
+
+- **If an `ics_feed` source already has the key `venue` or `address`**: it was ignored, and a run warned about it
+  (`config_unknown_key`). Now it is the place of the events for which the feed names none. Do a dry run, and compare its
+  adds, updates, and deletes with what you expect:
+  - The entries of these events are written again, once. A calendar in which more than `max_changes_per_run` entries
+    change writes nothing (["Over the limit"](docs/how-it-works.md#over-the-limit)).
+  - `only_venue` looks at this place too, so events that it kept out can come in. With `address` alone it sees the
+    address only, and the address is the whole place of the entry.
+  - If `only_venue` has a pattern for an empty place (`^$`), such an event does not match it any more. When no other
+    pattern matches the new place, its entry stays and gets the place, and with `mirror_delete` on it is deleted.
+  - When two sources list one event, a place that a feed names goes before the one of the config. Two places in the
+    config without a word in common keep new events of the same title and time apart, so give every source that can
+    list the same game the same place.
+  - A value that is not a text is a config error now.
+
+Without these two keys in an `ics_feed` source, nothing has to be done after the update.
+
+### Added
+
+- `ics_feed` has the keys `venue` and `address`: the place of an event for which the feed names none. An event
+  with a place keeps its own.
+
+### Documentation
+
+- A new section, ["One team out of a shared calendar"](docs/sources.md#one-team-out-of-a-shared-calendar), says how to
+  take the games of your team out of the calendar that a league, a rink, or a school publishes for all teams: when that
+  fits, a config to start from, and what you see when a game is moved, cancelled, or removed. The README points to it.
+- The table ["What it supports"](README.md#what-it-supports) names the run of all tests with a real Radicale on Ubuntu
+  that was made for this version. The table of 0.9.0 still named 0.6.0 there.
+- The README says in two sentences why towncal was built.
+
 ## [0.9.0] - 2027-01-01
 
 ### Look at these first
