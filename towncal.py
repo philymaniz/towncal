@@ -99,7 +99,7 @@ import xml.parsers.expat
 import zlib
 from zoneinfo import ZoneInfo, available_timezones
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 PROJECT_URL = "https://github.com/philymaniz/towncal"  # goes into the User-Agent
 DEFAULT_USER_AGENT = "towncal/%s" % VERSION + (" (+%s)" % PROJECT_URL if PROJECT_URL else "")
 # Kept from the tool towncal grew out of, so that calendars written by it stay recognised:
@@ -445,6 +445,7 @@ class Occ:
     ages: str = ""                     # these three are for the filters only: whom the event is for, what the
     price: str = ""                    # source says about its price beside cost, and that the page which names
     page_failed: bool = False          # the place could not be read
+    place_assumed: bool = False        # the place is the one of the config, for an event without one in the feed
     usual_minutes: int = 0             # how long such an event lasts, for a start without an end (0: 60 minutes)
     source_website: str = ""           # the key website of the source; website is only what the event itself names
     page_first: bool = True            # source_url goes before source_website as the link of the entry; not when it
@@ -2278,6 +2279,11 @@ def _ics_text(ev, name):
     return ics_unescape(v[0][1]).strip() if v else ""
 
 
+def config_place(src):
+    """(venue, address) that the config of an ics_feed names for events without a place; blanks only are not one."""
+    return src.get("venue", "").strip(), src.get("address", "").strip()
+
+
 def _ics_occ(src, ctx, uid, ev, start, all_day, length, key, single):
     """Occ entries of one occurrence (several for an event over several days)."""
     title = clean_title(_ics_text(ev, "SUMMARY"))
@@ -2304,7 +2310,11 @@ def _ics_occ(src, ctx, uid, ev, start, all_day, length, key, single):
                     and _ICS_TRIGGER.fullmatch(tv) and tv not in alarms:
                 alarms.append(tv)
         alarms = alarms[:3]
-    fields = dict(venue=_ics_text(ev, "LOCATION")[:300], description=desc, website=url,
+    venue, address = _ics_text(ev, "LOCATION")[:300], ""
+    assumed = not venue
+    if not venue:                        # the place that the config names for events without one
+        venue, address = config_place(src)
+    fields = dict(venue=venue, address=address, place_assumed=assumed, description=desc, website=url,
                   organizer=src.get("organizer", ""), source_url=url or src.get("site_url") or _feed_link(src),
                   page_first=bool(url or src.get("site_url")),
                   category=cats, status=status)
@@ -2888,7 +2898,7 @@ def _revize_event(src, ctx, base, ev):
         name, _, val = line.partition(":")
         if name.strip().upper() in ("RRULE", "RDATE", "EXDATE") and val.strip():
             vev.setdefault(name.strip().upper(), []).append(({}, val.strip()))
-    out = _ics_series(dict(src, site_url=page, keep_uids=False), ctx, str(ev["id"]), vev, {})
+    out = _ics_series(dict(src, site_url=page, keep_uids=False, venue="", address=""), ctx, str(ev["id"]), vev, {})
     for o in out:
         o.page_first = bool(link)
     return out
@@ -3734,7 +3744,8 @@ SOURCE_KEYS = {typ: frozenset(keys.split()) for typ, keys in {
                       "skip_lastmod_older_than_days use_description use_offers",
     "tribe_events": "base_url max_pages times_are_local",
     "librarycalendar_json": "address feed_url include_program_types venue",
-    "ics_feed": "feed_url keep_alarms keep_uids max_feed_bytes robots_disallow_ok site_url times_are_local use_description",
+    "ics_feed": "address feed_url keep_alarms keep_uids max_feed_bytes robots_disallow_ok site_url times_are_local use_description "
+                "venue",
     "legistar": "client days_ahead max_feed_bytes max_pages use_description website",
     "civicclerk": "client days_ahead max_feed_bytes max_pages use_description website",
     "escribe": "client days_ahead max_feed_bytes website",
@@ -3924,7 +3935,11 @@ def loc_tokens(venue, address, ignore=frozenset()):
 
 def locations_conflict(a, b, ignore=frozenset()):
     """True when both sides name a place and the places share no significant word (other venue):
-    same-title sessions at two venues stay two entries. Objects need .venue/.address or .location."""
+    same-title sessions at two venues stay two entries. Objects need .venue/.address or .location.
+    A place that the config assumes for an event without one (place_assumed) never contradicts a named one. Two
+    assumed places are compared like any two: sources of two venues keep their events apart."""
+    if getattr(a, "place_assumed", False) != getattr(b, "place_assumed", False):
+        return False
     ta = loc_tokens(getattr(a, "venue", ""), getattr(a, "address", "") or getattr(a, "location", ""), ignore)
     tb = loc_tokens(getattr(b, "venue", ""), getattr(b, "address", "") or getattr(b, "location", ""), ignore)
     return bool(ta and tb and not (ta & tb))
@@ -3969,6 +3984,7 @@ class Existing:
     status: str = ""                   # STATUS value as stored
     text: str = ""                     # the stored iCalendar text (for a status-only change)
     raw: bool = False                  # UID is not uid@event-sync (a kept feed UID)
+    place_assumed: bool = False        # its location is the place that the config has now (see assumed_locations)
 
 
 class Group:
@@ -4089,10 +4105,30 @@ def entry_link(occs):
     return chosen.website or next(filter(None, own), "") or chosen.source_website
 
 
+def entry_location(venue, address):
+    """The one line of an entry for its place; a venue that the address names already is not said twice."""
+    return ", ".join(x for x in (venue, address) if x and (x not in address or x == address))
+
+
+def assumed_locations(cal):
+    """The locations that entries have from the keys venue and address of the calendar's ics_feed sources, as
+    parse_existing reads them. An entry that has one of them counts as one whose place no feed named. An entry with
+    any other place is never taken for one. When a feed did name this very place, it is safe too: an entry whose event
+    is read in the same run is compared by what its sources say now, not by this. Only while that source is down, a game
+    that another feed lists at another place waits for it, and when the event is gone, a new one takes its entry."""
+    places = (entry_location(*config_place(s)) for s in cal["source"] if s["type"] == "ics_feed")
+    return {ical_escape(x).replace("\\,", ",").replace("\\;", ";") for x in places if x}
+
+
 def build_entry(g, cal, existing):
     """Merge one group of occurrences (same event from several sources) into one calendar entry; keeps the old UID when it exists."""
     occs = g.occs
     primary = occs[0]
+    placed = [o for o in occs if o.venue or o.address]
+    best = next((o for o in placed if not o.place_assumed), placed[0] if placed else None)
+    for o in placed:                     # a place of the config never beats a named one, and two are not mixed
+        if o.place_assumed and o is not best:
+            o.venue = o.address = ""
 
     def first(attr):
         """First non-empty value of an attribute over the group's occurrences."""
@@ -4112,7 +4148,7 @@ def build_entry(g, cal, existing):
             address = o.address
             break
     address = address or first("address")
-    location = ", ".join(x for x in (venue, address) if x and (x not in address or x == address))
+    location = entry_location(venue, address)
     status = primary.status
     notes = []
     for o in occs[1:]:
@@ -5193,6 +5229,9 @@ def sync_calendar(cfg, cal, dav, fetcher, state, log, args, clock=time.time, tod
     ignore = frozenset(w.lower() for w in cal.get("match_ignore_words", []))
     occs = attach_rain_dates(occs, cal.get("rain_date_pattern", r"(?i)\s*[-:]?\s*\brain date\b.*$"), ignore)
     counts["discovered"] = len(occs)
+    assumed = assumed_locations(cal)
+    for ex in existing.values():
+        ex.place_assumed = ex.location in assumed
     groups, counts["duplicates"] = group_occs(occs, existing, float(cal.get("match_threshold", 0.6)), ignore,
                                               today=keep_from, log=log)
     prio = {s["id"]: int(s.get("priority", 0)) for s in cal["source"]}
@@ -5722,6 +5761,9 @@ def load_config(path, old=None):
                 raise ValueError("source %r: robots_disallow_ok is for ics_feed only, true or false" % s["id"])
             if s["type"] == "ics_feed" and not isinstance(s.get("times_are_local", False), bool):
                 raise ValueError("source %r: times_are_local must be true or false" % s["id"])
+            for k in ("venue", "address"):
+                if s["type"] == "ics_feed" and not isinstance(s.get(k, ""), str):
+                    raise ValueError("source %r: %s must be a text" % (s["id"], k))
             if "api_key" in s:
                 raise ValueError("source %r: write the API key into a file that only you can read (chmod 600) and "
                                  "set api_key_file to its path" % s["id"])

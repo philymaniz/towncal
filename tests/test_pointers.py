@@ -108,7 +108,7 @@ class TestPointers(unittest.TestCase):
                 ("README.md", "Run it regularly", {"README.md", "towncal.py", "docs/phone.md"}),
                 ("README.md", "Your first calendar", {"README.md", "towncal.example.toml"}),
                 ("docs/configuration.md", "Mirror calendars", {"README.md", "towncal.py", "towncal.example.toml",
-                                                               "docs/configuration.md", "docs/how-it-works.md"}),
+                                                               "docs/configuration.md", "docs/how-it-works.md", "docs/sources.md"}),
                 ("docs/sources.md", "National parks", {"towncal.example.toml", "docs/sources.md"})):
             with self.subTest(old=old):
                 root = self.copy()

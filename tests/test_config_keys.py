@@ -154,7 +154,7 @@ class TestKnownKeys(unittest.TestCase):
     def test_every_source_type(self):
         self.assertEqual(set(es.SOURCE_KEYS), set(es.ADAPTERS))
         # what the shared iCalendar code reads and revize_calendar does not hand on from the config
-        not_used = {"revize_calendar": {"feed_url", "site_url", "keep_alarms", "keep_uids"},
+        not_used = {"revize_calendar": {"feed_url", "site_url", "keep_alarms", "keep_uids", "venue", "address"},
                     **{typ: {"use_description"} for typ in NO_DESCRIPTION}}
         for typ, adapter in es.ADAPTERS.items():
             got = self.keys_read(adapter.__name__, "src", set()) - es.SOURCE_COMMON - not_used.get(typ, set())
